@@ -150,6 +150,58 @@ class NativeBridge(private val svc: PetService) {
     @JavascriptInterface
     fun setBaifanRunning(on: Boolean) = svc.setBaifanRunning(on)
 
+    /** Android 原生截图：返回请求 id（异步通过 __dshScreenshotResult 回调）。 */
+    @JavascriptInterface
+    fun captureScreenshot(): String = svc.captureScreenshotAsync()
+
+    /** Android 原生语音听写：返回请求 id（异步通过 __dshSpeechResult 回调）。 */
+    @JavascriptInterface
+    fun startSpeechInput(): String = svc.startSpeechInputAsync()
+
+    /** 停止语音听写。 */
+    @JavascriptInterface
+    fun stopSpeechInput() {
+        svc.stopSpeechInput()
+    }
+
+    @JavascriptInterface
+    fun readNotesJson(): String = Store.readNotes(svc)
+
+    @JavascriptInterface
+    fun writeNotesJson(json: String): Boolean {
+        val ok = Store.writeNotes(svc, json)
+        // 气泡侧增删改笔记后刷新桌面小组件（否则组件看不到气泡里改的内容）
+        if (ok) {
+            try { NoteWidgetProvider.refresh(svc) } catch (e: Exception) {
+                android.util.Log.w("dsh-pet", "笔记写入后刷小组件失败: ${e.message}")
+            }
+        }
+        return ok
+    }
+
+    @JavascriptInterface
+    fun readTodosJson(): String = Store.readTodos(svc)
+
+    @JavascriptInterface
+    fun writeTodosJson(json: String): Boolean {
+        val ok = Store.writeTodos(svc, json)
+        // 气泡侧增删改待办后：① 重挂到点闹钟（否则新加的待办不会到点提醒）
+        // ② 刷新桌面小组件（否则小组件只显示提醒、看不到气泡里加的待办）
+        if (ok) {
+            try {
+                ReminderScheduler.armAllTodos(svc)
+            } catch (e: Exception) {
+                android.util.Log.w("dsh-pet", "待办闹钟重挂失败: ${e.message}")
+            }
+            try {
+                ReminderWidgetProvider.refresh(svc)
+            } catch (e: Exception) {
+                android.util.Log.w("dsh-pet", "待办写入后刷小组件失败: ${e.message}")
+            }
+        }
+        return ok
+    }
+
     /**
      * 提醒气泡点击 → 跳设置页提醒 tab 并定位到该条（focusId 可为空 = 只进提醒 tab）。
      * 由 reminder.js 的 __dshReminderBubble 气泡点击调用。
@@ -170,9 +222,26 @@ class NativeBridge(private val svc: PetService) {
      */
     @JavascriptInterface
     fun whisperBubbleRect(json: String) = svc.applyWhisperBubbleRect(json)
-    /** 长按菜单「查询天气」：由 weather-menu.js 调用，异步取数后在宠物旁弹天气气泡。 */
+    /**
+     * 长按菜单「查询天气」：异步取数后交给 JS 的 env 气泡（唯一天气气泡）。
+     * 开关/城市都读 ui-settings.json 的 flags（weatherEnabled / weatherCity）。
+     */
     @JavascriptInterface
-    fun weatherQuery() = svc.queryWeather()
+    fun weatherQuery() = svc.queryWeatherForBubble()
+
+    /**
+     * 天气查询（同步返回 JSON，供 JS 侧 /environment 调）：返回
+     * `{ok, region?, city?, weather?, reason?}`，字段与 JS 侧 EnvironmentFacts 同形。
+     *
+     * 为什么走这里：设置页与气泡必须用同一份数据源（WeatherClient）、同一个开关与城市，
+     * 否则同一个城市两处数值对不上、开关关了气泡照样能查。
+     *
+     * @param city 空串 = 用设置里配的城市（留空则按 IP 定位）
+     * @param fresh 保留参数（服务端本就不缓存，留着与 JS 侧调用形态一致）
+     */
+    @JavascriptInterface
+    fun weatherQueryJson(city: String, fresh: Boolean): String =
+        svc.weatherFactsJson(city, fresh)
 
     companion object {
         /**

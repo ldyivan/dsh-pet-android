@@ -16,12 +16,28 @@ android {
         applicationId = "com.dsh.pet"
         minSdk = 26
         targetSdk = 35
-        versionCode = 55
-        versionName = "1.3.16"
+        versionCode = 65
+        versionName = "2.0.0-re"
+    }
+
+    // 固定签名：项目内 keystore/dsh-pet.jks（2026-12-20 建，有效期 30 年）。
+    // 历史用的 debug 密钥随终端环境重置丢失，无法再签出可覆盖安装的包；
+    // 之后所有版本（debug/release）都用这把密钥，保证「检查更新」自动分发能覆盖安装。
+    signingConfigs {
+        create("dshpet") {
+            storeFile = file("../keystore/dsh-pet.jks")
+            storePassword = (project.findProperty("dshPetStorePassword") as String?) ?: "dshPet2026"
+            keyAlias = "dshpet"
+            keyPassword = (project.findProperty("dshPetKeyPassword") as String?) ?: "dshPet2026"
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("dshpet")
+        }
         release {
+            signingConfig = signingConfigs.getByName("dshpet")
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
@@ -53,6 +69,7 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.9.3")
     // WebViewAssetLoader：把 /dsh-pet-7340/pic、/font、/thumb、config.jsonc 映射到 assets
     implementation("androidx.webkit:webkit:1.11.0")
+    implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
     // 模型调用（OpenAI 兼容协议）
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }

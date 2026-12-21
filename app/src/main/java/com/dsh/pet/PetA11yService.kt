@@ -27,9 +27,14 @@ class PetA11yService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        Log.i("dsh-pet", "无障碍服务已连接：完全体模式可用（100% 不透明）")
-        // 已经在跑的桌宠窗口还是旧类型，类型 addView 之后改不了 —— 让服务重建一次
-        PetService.instance?.requestRebuild()
+        Log.i("dsh-pet", "无障碍服务已连接：不透明模式可用（100% 不透明）")
+        // 已经在跑的桌宠窗口还是旧类型（TYPE_APPLICATION_OVERLAY），类型 addView 之后改不了，
+        // 必须重建窗口才能换成 TYPE_ACCESSIBILITY_OVERLAY。
+        try {
+            PetService.instance?.requestRebuild()
+        } catch (e: Exception) {
+            Log.w("dsh-pet", "无障碍连接后重建窗口失败: ${e.message}")
+        }
     }
 
     /** 不读屏：不需要任何事件 */
@@ -40,7 +45,11 @@ class PetA11yService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         instance = null
         Log.i("dsh-pet", "无障碍服务已断开：回退普通悬浮窗（透明度回到系统上限）")
-        PetService.instance?.requestRebuild()
+        try {
+            PetService.instance?.requestRebuild()
+        } catch (e: Exception) {
+            Log.w("dsh-pet", "无障碍断开后重建窗口失败: ${e.message}")
+        }
         return super.onUnbind(intent)
     }
 

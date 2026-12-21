@@ -65,6 +65,9 @@ export const CHAT_CSS = [
   '.dsh-pet-chat-input::placeholder{color:rgba(43,43,43,.45)}',
   '.dsh-pet-chat-input:disabled{opacity:.55}',
   '.dsh-pet-chat-err{color:#d94f3d;font-size:12px;padding:0 12px 8px;white-space:pre-wrap;overflow-wrap:anywhere}',
+  // Android：发送中在右下角转圈（原生侧收不到「正在生成」信号，只能靠这个反馈）
+  '.dsh-pet-chat-loading{position:absolute;right:9px;bottom:9px;width:12px;height:12px;border:2px solid rgba(43,43,43,.18);border-top-color:#2b2b2b;border-radius:50%;animation:dsh-pet-chat-spin .7s linear infinite;display:none;pointer-events:none}',
+  '@keyframes dsh-pet-chat-spin{to{transform:rotate(360deg)}}',
 ].join('');
 
 /** 输入框宽度自适应参数：初始小宽 → 随文本增宽 → 封顶后折行增高 */
@@ -156,8 +159,12 @@ export function mountChatDialog(opts: {
   err.className = 'dsh-pet-chat-err';
   err.style.display = 'none';
 
+  const loading = document.createElement('div');
+  loading.className = 'dsh-pet-chat-loading';
+
   root.appendChild(input);
   root.appendChild(err);
+  root.appendChild(loading);
   document.body.appendChild(root);
 
   // 位置：以 (x,y) 落点，超出 clamp 矩形夹回
@@ -173,11 +180,12 @@ export function mountChatDialog(opts: {
     if (closed) return;
     closed = true;
     document.removeEventListener('mousedown', onDocPointerDown, true);
+    document.removeEventListener('touchstart', onDocPointerDown, { capture: true } as EventListenerOptions);
     document.removeEventListener('keydown', onDocKeyDown, true);
     root.remove();
     if (onClose) onClose();
   };
-  const onDocPointerDown = (e: MouseEvent): void => {
+  const onDocPointerDown = (e: Event): void => {
     if (closed) return;
     if (root.contains(e.target as Node)) return;
     close();
@@ -187,6 +195,8 @@ export function mountChatDialog(opts: {
     if (e.key === 'Escape') close();
   };
   document.addEventListener('mousedown', onDocPointerDown, true);
+  // Android 触摸屏：只有 mousedown 时点弹窗外面关不掉（原生触摸注入不一定会补发 mousedown）
+  document.addEventListener('touchstart', onDocPointerDown, { capture: true, passive: true });
   document.addEventListener('keydown', onDocKeyDown, true);
 
   const doSend = (): void => {
@@ -195,6 +205,7 @@ export function mountChatDialog(opts: {
     if (!text) return;
     sending = true;
     input.disabled = true;
+    loading.style.display = 'block';
     sendChat(withPet, text)
       .then((state) => {
         if (state.ok) {
@@ -212,6 +223,7 @@ export function mountChatDialog(opts: {
       .finally(() => {
         sending = false;
         input.disabled = false;
+        loading.style.display = 'none';
         if (!closed) input.focus();
       });
   };

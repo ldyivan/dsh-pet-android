@@ -4,6 +4,7 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -76,10 +77,93 @@ object ReminderScheduler {
                 }
             }
         }
+        // 气泡待办（/todos 同源）也按 dueAt 挂闹钟
+        try {
+            armAllTodos(ctx)
+        } catch (e: Exception) {
+            Log.w("dsh-pet", "待办闹钟重挂失败: ${e.message}")
+        }
     }
 
     /** 提前提醒用的 requestCode 偏移（与正常闹钟错开，避免相互覆盖）。 */
     private const val ADVANCE_OFFSET = 2000
+
+    /** 气泡待办（todos.json）闹钟的 requestCode 基址（与提醒错开，避免相互覆盖）。 */
+    private const val TODO_REQ_BASE = 49000
+
+    /**
+     * 重挂气泡待办（/todos 同源 todos.json）的到点闹钟。
+     * 待办只有 dueAt 一个时间字段：到点弹气泡 + 通知，写 lastRemindedAt 防重复。
+     */
+    fun armAllTodos(ctx: Context) {
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val list = loadTodos(ctx)
+        val now = System.currentTimeMillis()
+        val due = ArrayList<String>()
+        for ((idx, t) in list.withIndex()) {
+            if (t.optBoolean("done", false)) continue
+            val dueAt = t.optLong("dueAt", 0L)
+            if (dueAt <= 0L) continue
+            val id = t.optString("id", "")
+            if (id.isEmpty()) continue
+            val last = t.optLong("lastRemindedAt", 0L)
+            if (dueAt > now) {
+                scheduleTodo(am, ctx, id, dueAt, idx)
+            } else if (last < dueAt) {
+                due.add(id)
+            }
+        }
+        if (due.isNotEmpty()) {
+            val i = Intent(ctx, PetService::class.java).apply {
+                action = PetService.ACTION_TODO_FIRE
+                putExtra(PetService.EXTRA_TODO_IDS, due.toTypedArray())
+            }
+            try {
+                ctx.startForegroundService(i)
+            } catch (e: Exception) {
+                ctx.startService(i)
+            }
+        }
+    }
+
+    private fun scheduleTodo(am: AlarmManager, ctx: Context, id: String, timeMs: Long, idx: Int) {
+        val i = Intent(ctx, ReminderAlarmReceiver::class.java).apply {
+            action = ReminderAlarmReceiver.ACTION_TODO
+            putExtra(ReminderAlarmReceiver.EXTRA_ID, id)
+        }
+        val pi = PendingIntent.getBroadcast(
+            ctx, TODO_REQ_BASE + (idx % 400), i,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        try {
+            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, timeMs, pi)
+        } catch (e: Exception) {
+            try {
+                am.set(AlarmManager.RTC_WAKEUP, timeMs, pi)
+            } catch (_: Exception) { }
+        }
+    }
+
+    /** 读气泡待办列表（todos.json，与 WebView /todos 同源）。 */
+    fun loadTodos(ctx: Context): List<JSONObject> {
+        val raw = Store.readTodos(ctx)
+        if (raw.isBlank()) return emptyList()
+        return try {
+            val arr = JSONObject(raw).optJSONArray("todos") ?: JSONArray()
+            val out = ArrayList<JSONObject>()
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { out.add(it) }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /** 写回气泡待办列表（todos.json）。 */
+    fun saveTodos(ctx: Context, list: List<JSONObject>): Boolean {
+        val arr = JSONArray()
+        for (o in list) arr.put(o)
+        return Store.writeTodos(ctx, JSONObject().put("version", 1).put("todos", arr).toString())
+    }
 
     /** 造一个只改 timeMs 的副本。 */
     private fun Reminder.withTimeMs(t: Long): Reminder = when (this) {

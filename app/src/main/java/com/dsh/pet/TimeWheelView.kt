@@ -64,7 +64,7 @@ class TimeWheelView(context: Context) : View(context) {
 
     private val columns = Array(COLUMNS) { i ->
         when (i) {
-            0 -> Column(2024, 2035, { "${it}" }).also { c -> c.value = now.year.toFloat() }
+            0 -> Column(now.year - 1, now.year + 10, { "${it}" }).also { c -> c.value = now.year.toFloat() }
             1 -> Column(1, 12, { "%02d".format(it) }).also { c -> c.value = now.monthValue.toFloat() }
             2 -> Column(1, YearMonth.of(now.year, now.monthValue).lengthOfMonth(),
                 { "%02d".format(it) }).also { c -> c.value = now.dayOfMonth.toFloat() }
@@ -323,14 +323,23 @@ class TimeWheelView(context: Context) : View(context) {
         Choreographer.getInstance().postFrameCallback(snapFrameCallback!!)
     }
 
+    /**
+     * 设定六列初值。
+     *
+     * 必须逐列夹到 min..max：越界值会让 onDraw 的 relRow（= s - value）变成几十行，
+     * 整列被推到视图外、一个数字都不显示（新增待办传 dueAt=0 时就是 1970 年，
+     * 用户看到的是「年份列空白，滚一下才出来」）。
+     */
     fun setPicked(y: Int, m: Int, d: Int, h: Int, mi: Int, s: Int) {
-        columns[0].value = y.toFloat()
-        columns[1].value = m.toFloat()
-        columns[2].max = daysInMonth(y, m)
+        val yy = y.coerceIn(columns[0].min, columns[0].max)
+        val mm = m.coerceIn(columns[1].min, columns[1].max)
+        columns[0].value = yy.toFloat()
+        columns[1].value = mm.toFloat()
+        columns[2].max = daysInMonth(yy, mm)
         columns[2].value = d.coerceIn(1, columns[2].max).toFloat()
-        columns[3].value = h.toFloat()
-        columns[4].value = mi.toFloat()
-        columns[5].value = s.toFloat()
+        columns[3].value = h.coerceIn(columns[3].min, columns[3].max).toFloat()
+        columns[4].value = mi.coerceIn(columns[4].min, columns[4].max).toFloat()
+        columns[5].value = s.coerceIn(columns[5].min, columns[5].max).toFloat()
         invalidate()
     }
 }

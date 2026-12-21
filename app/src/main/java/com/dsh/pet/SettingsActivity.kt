@@ -79,6 +79,8 @@ class SettingsActivity : AppCompatActivity() {
     companion object {
         /** 启动时携带「进提醒 tab」标记（提醒气泡/通知点击跳列表用） */
         const val EXTRA_REMINDER_TAB = "com.dsh.pet.extra.REMINDER_TAB"
+        /** 从笔记桌面小组件/通知进入：直接切到笔记 tab。 */
+        const val EXTRA_NOTES_TAB = "com.dsh.pet.extra.NOTES_TAB"
         /** 定位到某条提醒（滚动 + 高亮）；为空则定位到列表头 */
         const val EXTRA_FOCUS_REMINDER_ID = "com.dsh.pet.extra.FOCUS_REMINDER_ID"
     }
@@ -125,9 +127,21 @@ class SettingsActivity : AppCompatActivity() {
     private var undoSnapshot: String? = null
     private var undoTimer: Runnable? = null
     private lateinit var tabReminderBtn: Button
+    private lateinit var tabNotesBtn: Button
     private lateinit var tabSettingsBtn: Button
-    private var activeTabIsReminder = false
+    private var activeTab: String = "settings" // reminder | notes | settings
     private var reminderFocusId: String? = null
+
+    // ---- 笔记 tab（与桌宠气泡 /notes 同源）----
+    private lateinit var notesTabRoot: LinearLayout
+    private lateinit var notesTabScroll: ScrollView
+    private lateinit var notesListContainer: LinearLayout
+    private lateinit var notesEmpty: TextView
+    private var notesQuery = ""
+
+    // ---- 待办（与桌宠气泡 /todos 同源，展示在提醒 tab 内）----
+    private lateinit var todoListContainer: LinearLayout
+    private lateinit var todoEmpty: TextView
     // 提醒倒计时：当前列表每项 (标签, 目标时间ms)，cdTick 每秒刷新文案（<12h 精确到秒）
     private val countdownLabels = ArrayList<TextView>()
     private val countdownTargets = ArrayList<Long>()
@@ -156,10 +170,9 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var sizeVal: TextView
     private lateinit var opacitySeek: SeekBar
     private lateinit var opacityVal: TextView
-    private lateinit var trustedSwitch: Switch
-    private lateinit var trustedHint: TextView
     /** Android 12+ 才有的「上限 xx% 是系统限制」说明，低版本没有这块 */
     private var opacityHint: TextView? = null
+    private var opacityA11yBtn: Button? = null
     /** 当前实际透明度（opacityMin~1.0）：滑块量程变化时用它反推位置 */
     private var opacityValue: Double = 1.0
     private lateinit var countSeek: SeekBar
@@ -200,7 +213,7 @@ class SettingsActivity : AppCompatActivity() {
 
     // 显示大小：视口宽度的 40% ~ 90%（与 host.ts 的 PET_RATIO_MIN/MAX 对齐）
     private val sizeMin = 0.40
-    private val sizeMax = 0.90
+    private val sizeMax = 1.60
     private val opacityMin = 0.30
 
     /**
@@ -213,6 +226,8 @@ class SettingsActivity : AppCompatActivity() {
      */
     private fun systemOpacityMax(): Double {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return 1.00
+        // 无障碍「不透明模式」开启时，窗口是可信覆盖层，不受遮挡阈值限制。
+        if (PetA11yService.isEnabled()) return 1.00
         val fallback = 0.8f
         val raw = try {
             Settings.Global.getFloat(contentResolver, "maximum_obscuring_opacity_for_touch", fallback)
@@ -222,24 +237,13 @@ class SettingsActivity : AppCompatActivity() {
         return (raw - 0.02f).coerceIn(0.30f, 1.0f).toDouble()
     }
 
-    /** 「完全体模式」开关是否已打开（ui-settings.json 的 trustedOverlay） */
-    private fun trustedRequested(): Boolean = try {
-        JSONObject(Store.readUiSettings(this)).optBoolean("trustedOverlay", false)
-    } catch (e: Exception) {
-        false
-    }
-
-    /** 完全体模式是否真的生效：开关打开 **且** 无障碍服务已连接 */
-    private fun trustedActive(): Boolean = trustedRequested() && PetA11yService.isEnabled()
-
     /**
-     * 透明度滑块的**真实**量程上限。
-     *
-     * 普通模式 = 系统遮挡阈值（约 78%）；完全体模式下窗口是可信覆盖层，不受该阈值约束，
-     * 直接给到 100%。用 getter 而不是 lazy —— 用户随时可能开关无障碍，量程必须跟着变。
+     * 透明度滑块上限：UI 允许拉到 100%。
+     * 实际应用时由 PetService.applyWindowOpacity() 按系统 obscuring opacity 上限安全夹取（Android 12+ 普通悬浮窗通常约 78%），
+     * 避免超过系统限制导致桌面触摸被拦截。
      */
     private val opacityMax: Double
-        get() = if (trustedActive()) 1.00 else systemOpacityMax()
+        get() = 1.0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -264,22 +268,39 @@ class SettingsActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.getBooleanExtra(EXTRA_REMINDER_TAB, false)) {
-            reminderFocusId = intent.getStringExtra(EXTRA_FOCUS_REMINDER_ID)
-            switchTab(true)
-            refreshReminderList()
+        val focus = intent.getStringExtra(EXTRA_FOCUS_REMINDER_ID)
+        val openNotes = intent.getBooleanExtra(EXTRA_NOTES_TAB, false)
+        if (openNotes) {
+            switchTab("notes")
+            return
+        }
+        val openTab = intent.getBooleanExtra(EXTRA_REMINDER_TAB, false)
+        if (openTab || !focus.isNullOrEmpty()) {
+            reminderFocusId = focus
+            switchTab("reminder")
+            if (!focus.isNullOrEmpty()) {
+                val id = focus
+                main.postDelayed({ focusReminderItem(id) }, 300L)
+                reminderFocusId = null
+            }
         }
     }
 
     override fun onResume() {
         super.onResume()
         refreshPermState()
-        // 用户可能刚从系统无障碍页回来：量程与文案要立刻跟着变
-        refreshTrustedUi()
+        // 无额外无障碍模式
         // 状态可能被通知栏改掉（隐藏/显示、服务被系统回收），本页在前台时就该跟着变：
         // 之前只在 onResume 刷一次，用户从通知栏隐藏再切回来，按钮文案还是旧的。
         main.removeCallbacks(statePoll)
         main.postDelayed(statePoll, 400L)
+        // 同源数据（气泡 /notes /todos）可能在 WebView 侧被改过，回到主页面时刷新
+        if (::contentFrame.isInitialized) {
+            when (activeTab) {
+                "reminder" -> { refreshReminderList(); refreshTodoList() }
+                "notes" -> refreshNotesList()
+            }
+        }
     }
 
     override fun onPause() {
@@ -442,21 +463,17 @@ class SettingsActivity : AppCompatActivity() {
             addView(opacitySeek)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 // 如实告知：不是没生效，是系统不允许（见 PetService.obscuringAlphaLimit 注释）。
-                // 数字用实时阈值，不再写死 78%（不同 ROM 的阈值可以不一样）；开了完全体模式就是 100%。
                 opacityHint = desc("")
                 addView(opacityHint)
             }
-            // 完全体模式：用无障碍覆盖层绕过 Android 12+ 的遮挡判定，透明度才能真到 100%
-            trustedSwitch = Switch(this@SettingsActivity).apply {
-                text = "完全体模式（透明度可到 100%）"
-                textSize = 14f
-                setTextColor(colorRes(R.color.dsh_text_secondary))
-                setPadding(0, dp(10), 0, dp(2))
-                setOnCheckedChangeListener { _, checked -> if (!loading) onTrustedChanged(checked) }
-            }
-            addView(trustedSwitch)
-            trustedHint = desc("")
-            addView(trustedHint)
+            // 100% 不透明：需要把渲染窗挂成系统「可信覆盖层」（无障碍服务 Context）。
+            opacityA11yBtn = pill("开启 100% 不透明模式", false) { openA11ySettings() }
+            addView(
+                opacityA11yBtn,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(8) },
+            )
 
             countVal = valueLabel()
             addView(labelRow("宠物数量", countVal))
@@ -577,14 +594,24 @@ class SettingsActivity : AppCompatActivity() {
                 setPadding(0, dp(10), 0, 0)
             }
             val queryBtn = pill("立即查询", false) {
-                weatherVal.text = "查询中…"
                 Store.prefSet(this@SettingsActivity, "weatherEnabled", weatherSw.isChecked)
                 Store.prefSetStr(this@SettingsActivity, "weatherCity", cityEdit.text.toString().trim())
+                if (!weatherSw.isChecked) {
+                    weatherVal.text = "天气未开启：打开「启用天气」后再查"
+                    return@pill
+                }
+                weatherVal.text = "查询中…"
+                // 与气泡同一份数据源（WeatherClient），结果也只走同一个 env 气泡
                 WeatherClient.query(this@SettingsActivity) { r ->
                     weatherVal.text = if (r.ok) "当前：" + r.line() else r.reason
-                    // 服务在跑就顺手在宠物旁弹一张天气小卡（没跑就只显示在设置页）
-                    if (r.ok && Store.prefBool(this@SettingsActivity, "weatherShowBubble", true)) {
-                        PetService.instance?.showWeatherBubble(r.line(), r.icon)
+                    if (r.ok && r.weather != null) {
+                        val payload = JSONObject()
+                            .put("city", r.city)
+                            .put("weather", r.weather)
+                            .put("petId", "main")
+                            .put("ts", System.currentTimeMillis())
+                        if (r.region.isNotEmpty()) payload.put("region", r.region)
+                        PetService.instance?.showEnvBubble(payload)
                     }
                 }
             }
@@ -676,8 +703,9 @@ class SettingsActivity : AppCompatActivity() {
         })
         // ---------------- 提醒 tab（与设置同栏，放内容区上方标题栏下方最底部） ----------------
         reminderTabRoot = buildReminderTab()
+        notesTabRoot = buildNotesTab()
 
-        // 内容区：两个 ScrollView（设置 / 提醒）叠在 FrameLayout 里，切 tab 只切可见性
+        // 内容区：三个 ScrollView（设置 / 提醒 / 笔记）叠在 FrameLayout 里，切 tab 只切可见性
         settingsTabScroll = ScrollView(this).apply {
             addView(root, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             setBackgroundColor(colorRes(R.color.dsh_bg))
@@ -688,15 +716,44 @@ class SettingsActivity : AppCompatActivity() {
             setBackgroundColor(colorRes(R.color.dsh_bg))
             isVerticalScrollBarEnabled = false
         }
+        notesTabScroll = ScrollView(this).apply {
+            addView(notesTabRoot, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setBackgroundColor(colorRes(R.color.dsh_bg))
+            isVerticalScrollBarEnabled = false
+        }
+        val notesSwipe = androidx.swiperefreshlayout.widget.SwipeRefreshLayout(this).apply {
+            setColorSchemeColors(colorRes(R.color.dsh_accent))
+            addView(notesTabScroll, ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            ))
+            setOnRefreshListener {
+                refreshNotesList()
+                isRefreshing = false
+            }
+        }
+        val reminderSwipe = androidx.swiperefreshlayout.widget.SwipeRefreshLayout(this).apply {
+            setColorSchemeColors(colorRes(R.color.dsh_accent))
+            addView(reminderTabScroll, ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            ))
+            setOnRefreshListener {
+                refreshReminderList(); refreshTodoList()
+                isRefreshing = false
+            }
+        }
         contentFrame = FrameLayout(this).apply {
             addView(settingsTabScroll, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             ))
-            addView(reminderTabScroll, FrameLayout.LayoutParams(
+            addView(reminderSwipe, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            ))
+            addView(notesSwipe, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             ))
         }
-        reminderTabScroll.visibility = View.GONE
+        reminderSwipe.visibility = View.GONE
+        notesSwipe.visibility = View.GONE
 
         // 外层：内容区占满 + 底部固定 tab 栏（需求：提醒 与 设置 放在同一栏）
         // 内容区外套 FrameLayout：底部悬浮提示（撤销条）叠在其上，不挤占列表布局
@@ -722,9 +779,10 @@ class SettingsActivity : AppCompatActivity() {
 
         // 从通知/气泡跳来：带定位 id 则默认进提醒 tab
         reminderFocusId = intent?.getStringExtra(EXTRA_FOCUS_REMINDER_ID)
-        if (intent?.getBooleanExtra(EXTRA_REMINDER_TAB, false) == true) {
-            switchTab(true)
-            refreshReminderList()
+        if (intent?.getBooleanExtra(EXTRA_NOTES_TAB, false) == true) {
+            switchTab("notes")
+        } else if (intent?.getBooleanExtra(EXTRA_REMINDER_TAB, false) == true) {
+            switchTab("reminder")
             if (!reminderFocusId.isNullOrEmpty()) {
                 // 先取局部 val 捕获非空值：lambda 300ms 后执行时 reminderFocusId 已被置 null，
                 // 直接读字段会 NPE（崩溃 580 行根因）；if 内已确认非空，!! 安全
@@ -733,7 +791,7 @@ class SettingsActivity : AppCompatActivity() {
                 reminderFocusId = null
             }
         } else {
-            refreshReminderList()
+            switchTab("settings")
         }
         return outer
     }
@@ -747,14 +805,13 @@ class SettingsActivity : AppCompatActivity() {
             setBackgroundColor(colorRes(R.color.dsh_bg_card))
             elevation = dp(6).toFloat()
         }
-        tabReminderBtn = tabBarPill("提醒") { switchTab(true) }
-        tabSettingsBtn = tabBarPill("设置") { switchTab(false) }
+        tabReminderBtn = tabBarPill("提醒") { switchTab("reminder") }
+        tabNotesBtn = tabBarPill("笔记") { switchTab("notes") }
+        tabSettingsBtn = tabBarPill("设置") { switchTab("settings") }
         bar.addView(tabReminderBtn, LinearLayout.LayoutParams(0, dp(44), 1f))
-        bar.addView(
-            View(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(8), 0)
-            }
-        )
+        bar.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 0) })
+        bar.addView(tabNotesBtn, LinearLayout.LayoutParams(0, dp(44), 1f))
+        bar.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 0) })
         bar.addView(tabSettingsBtn, LinearLayout.LayoutParams(0, dp(44), 1f))
         paintTabBar()
         return bar
@@ -776,14 +833,25 @@ class SettingsActivity : AppCompatActivity() {
         setOnClickListener { onClick() }
     }
 
-    /** 切 tab：改可见性 + 刷 tab 栏选中态。toReminder=true 进提醒页。 */
-    private fun switchTab(toReminder: Boolean) {
-        if (activeTabIsReminder == toReminder) return
-        activeTabIsReminder = toReminder
-        // contentFrame[0]=设置 scroll，[1]=提醒 scroll，切 tab 只翻可见性
-        contentFrame.getChildAt(0)?.visibility = if (toReminder) View.GONE else View.VISIBLE
-        contentFrame.getChildAt(1)?.visibility = if (toReminder) View.VISIBLE else View.GONE
-        if (toReminder) refreshReminderList()
+    /** 切 tab：reminder / notes / settings */
+    private fun switchTab(tab: String) {
+        if (activeTab == tab) {
+            // 重复点刷新当前页
+            when (tab) {
+                "reminder" -> { refreshReminderList(); refreshTodoList() }
+                "notes" -> refreshNotesList()
+            }
+            return
+        }
+        activeTab = tab
+        // contentFrame[0]=设置 [1]=提醒 [2]=笔记
+        contentFrame.getChildAt(0)?.visibility = if (tab == "settings") View.VISIBLE else View.GONE
+        contentFrame.getChildAt(1)?.visibility = if (tab == "reminder") View.VISIBLE else View.GONE
+        contentFrame.getChildAt(2)?.visibility = if (tab == "notes") View.VISIBLE else View.GONE
+        when (tab) {
+            "reminder" -> { refreshReminderList(); refreshTodoList() }
+            "notes" -> refreshNotesList()
+        }
         paintTabBar()
     }
 
@@ -795,8 +863,736 @@ class SettingsActivity : AppCompatActivity() {
                 14, 0,
             )
         }
-        paint(tabReminderBtn, activeTabIsReminder)
-        paint(tabSettingsBtn, !activeTabIsReminder)
+        paint(tabReminderBtn, activeTab == "reminder")
+        paint(tabNotesBtn, activeTab == "notes")
+        paint(tabSettingsBtn, activeTab == "settings")
+    }
+
+    /**
+     * 应用风格弹窗构造器：API 与 AlertDialog.Builder 常用子集一致，
+     * 但渲染成与设置页同风格的卡片（圆角、主题色、pill 按钮），替代系统白底弹窗。
+     */
+    private inner class AppDialogBuilder(private val ctx: Context) {
+        private var titleText: String = ""
+        private var messageText: String? = null
+        private var contentView: View? = null
+        private var contentScroll: android.widget.ScrollView? = null
+        private var positiveText: String = "确定"
+        private var positiveAction: ((android.content.DialogInterface, Int) -> Unit)? = null
+        private var negativeText: String? = null
+        private var negativeAction: ((android.content.DialogInterface, Int) -> Unit)? = null
+
+        fun setTitle(t: CharSequence?): AppDialogBuilder { titleText = t?.toString().orEmpty(); return this }
+        fun setMessage(m: CharSequence?): AppDialogBuilder { messageText = m?.toString(); return this }
+        fun setView(v: View?): AppDialogBuilder { contentView = v; return this }
+        fun setPositiveButton(
+            t: CharSequence?,
+            a: ((android.content.DialogInterface, Int) -> Unit)?,
+        ): AppDialogBuilder { positiveText = t?.toString() ?: "确定"; positiveAction = a; return this }
+        fun setNegativeButton(
+            t: CharSequence?,
+            a: ((android.content.DialogInterface, Int) -> Unit)?,
+        ): AppDialogBuilder { negativeText = t?.toString(); negativeAction = a; return this }
+
+        fun show(): android.app.Dialog {
+            val card = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundRect(colorRes(R.color.dsh_bg_card), 22, 0)
+                setPadding(dp(18), dp(18), dp(18), dp(16))
+            }
+            if (titleText.isNotEmpty()) card.addView(TextView(ctx).apply {
+                text = titleText
+                textSize = 17f
+                includeFontPadding = false
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setTextColor(colorRes(R.color.dsh_text_primary))
+            })
+            if (messageText != null) card.addView(TextView(ctx).apply {
+                text = messageText
+                textSize = 13.5f
+                setTextColor(colorRes(R.color.dsh_text_secondary))
+                setPadding(0, dp(10), 0, 0)
+            })
+            if (contentView != null) {
+                // 内容区套滚动：待办弹窗（输入框 + 200dp 时间轮 + 清除按钮）在矮屏上会把
+                // 「取消/保存」顶出屏幕。超高时（见下方 85% 屏高封顶）内部滚。
+                val sv = android.widget.ScrollView(ctx).apply {
+                    isVerticalScrollBarEnabled = true
+                    addView(contentView, android.view.ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                }
+                contentScroll = sv
+                card.addView(sv, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(14) })
+            }
+
+            val dlg = android.app.Dialog(ctx)
+            val buttons = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(18), 0, 0)
+            }
+            if (negativeText != null) {
+                buttons.addView(pill(negativeText!!, false) {
+                    negativeAction?.invoke(dlg, 0)
+                    dlg.dismiss()
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            }
+            buttons.addView(pill(positiveText, true) {
+                positiveAction?.invoke(dlg, 0)
+                dlg.dismiss()
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (negativeText != null) leftMargin = dp(10)
+            })
+            card.addView(buttons)
+
+            dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+            dlg.setContentView(card)
+            dlg.window?.setLayout(
+                (resources.displayMetrics.widthPixels * 0.9).toInt(),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            dlg.window?.setBackgroundDrawable(ColorDrawable(0x00000000.toInt()))
+            // 弹窗总高封顶 85% 屏高：超出的部分交给内容区 ScrollView 内部滚，
+            // 保证「取消/保存」始终在屏内可见。
+            card.post {
+                val maxH = (resources.displayMetrics.heightPixels * 0.85).toInt()
+                if (card.height > maxH) {
+                    (card.layoutParams as? LinearLayout.LayoutParams)?.height = maxH
+                    (contentScroll?.layoutParams as? LinearLayout.LayoutParams)?.let {
+                        it.height = 0
+                        it.weight = 1f
+                    }
+                    card.requestLayout()
+                }
+            }
+            dlg.show()
+            return dlg
+        }
+    }
+
+    /**
+     * 应用风格弹窗（替代系统 AlertDialog 的白底直角观感）。
+     * 卡片背景/圆角/描边与设置页一致，按钮用 pill。
+     */
+    private fun showAppDialog(
+        title: String,
+        content: View?,
+        positive: String,
+        onPositive: () -> Unit,
+        negative: String = "取消",
+        message: String? = null,
+    ) {
+        val ctx = this@SettingsActivity
+        val card = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundRect(colorRes(R.color.dsh_bg_card), 22, 0)
+            setPadding(dp(18), dp(18), dp(18), dp(16))
+        }
+        card.addView(TextView(ctx).apply {
+            text = title
+            textSize = 17f
+            includeFontPadding = false
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(colorRes(R.color.dsh_text_primary))
+        })
+        if (message != null) {
+            card.addView(TextView(ctx).apply {
+                text = message
+                textSize = 13.5f
+                setTextColor(colorRes(R.color.dsh_text_secondary))
+                setPadding(0, dp(10), 0, 0)
+            })
+        }
+        if (content != null) {
+            card.addView(content, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) })
+        }
+        val dlg = android.app.Dialog(ctx)
+        card.addView(LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(18), 0, 0)
+            addView(pill(negative, false) { dlg.dismiss() },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(pill(positive, true) { onPositive(); dlg.dismiss() },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(10) })
+        })
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        dlg.setContentView(card)
+        dlg.window?.setLayout(
+            (resources.displayMetrics.widthPixels * 0.9).toInt(),
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        dlg.window?.setBackgroundDrawable(ColorDrawable(0x00000000.toInt()))
+        dlg.show()
+    }
+
+    // ============================================================ 笔记 tab（与桌宠气泡 /notes 同源）
+
+    private fun buildNotesTab(): LinearLayout {
+        val ctx = this@SettingsActivity
+        val root = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(24), dp(16), dp(32))
+        }
+        root.addView(TextView(ctx).apply {
+            text = "笔记"
+            textSize = 22f
+            includeFontPadding = false
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(colorRes(R.color.dsh_text_primary))
+        })
+        root.addView(TextView(ctx).apply {
+            text = "与桌宠气泡笔记同源（同一份数据）。可在这里增删改查。"
+            textSize = 12.5f
+            setTextColor(colorRes(R.color.dsh_text_hint))
+            setPadding(0, dp(8), 0, 0)
+        })
+
+        val searchEt = EditText(ctx).apply {
+            hint = "搜索标题 / 正文 / 分类"
+            textSize = 14f
+            setSingleLine(true)
+            setText(notesQuery)
+            setTextColor(colorRes(R.color.dsh_text_input))
+            setHintTextColor(colorRes(R.color.dsh_text_faint))
+            background = roundRect(colorRes(R.color.dsh_input_bg), PILL_RADIUS, colorRes(R.color.dsh_accent_stroke))
+            setPadding(dp(14), 0, dp(14), 0)
+            minHeight = dp(PILL_H)
+            gravity = Gravity.CENTER_VERTICAL
+            includeFontPadding = false
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    val q = s?.toString().orEmpty()
+                    if (q != notesQuery) { notesQuery = q; refreshNotesList() }
+                }
+            })
+        }
+        root.addView(LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12), 0, 0)
+            addView(searchEt, LinearLayout.LayoutParams(0, dp(PILL_H), 1f))
+            addView(pill("刷新", false) { refreshNotesList(); Toast.makeText(ctx, "已刷新", Toast.LENGTH_SHORT).show() },
+                LinearLayout.LayoutParams(dp(64), dp(PILL_H)).apply { leftMargin = dp(8) })
+            addView(pill("＋ 新增", true) { showNoteEditor(null) },
+                LinearLayout.LayoutParams(dp(84), dp(PILL_H)).apply { leftMargin = dp(8) })
+        })
+
+        notesEmpty = TextView(ctx).apply {
+            text = "还没有笔记，点右上角「＋ 新增」。"
+            textSize = 14f
+            setTextColor(colorRes(R.color.dsh_text_faint))
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(18), dp(24), 0)
+        }
+        root.addView(notesEmpty)
+        notesListContainer = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(notesListContainer)
+        return root
+    }
+
+    // 读写统一走 NoteStore（设置页 / 桌面组件 / 独立编辑页共用同一份解析与写盘）
+    private fun readNotesList(): MutableList<JSONObject> = NoteStore.read(this)
+
+    private fun saveNotesList(list: List<JSONObject>): Boolean = NoteStore.write(this, list)
+
+    private fun refreshNotesList() {
+        if (!::notesListContainer.isInitialized) return
+        val list = readNotesList()
+        val q = notesQuery.trim().lowercase()
+        val filtered = if (q.isEmpty()) list else list.filter {
+            val title = it.optString("title", "").lowercase()
+            val body = it.optString("body", "").lowercase()
+            val cat = it.optString("category", "").lowercase()
+            title.contains(q) || body.contains(q) || cat.contains(q)
+        }.sortedWith(compareByDescending<JSONObject> { it.optBoolean("isPinned", false) }
+            .thenByDescending { it.optLong("updatedAt", it.optLong("createdAt", 0L)) })
+
+        notesListContainer.removeAllViews()
+        notesEmpty.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
+        notesEmpty.text = when {
+            list.isEmpty() -> "还没有笔记，点右上角「＋ 新增」。"
+            filtered.isEmpty() -> "没有匹配「$q」的笔记。"
+            else -> ""
+        }
+
+        val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+        for (note in filtered) {
+            val card = LinearLayout(ctx()).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = roundRect(colorRes(R.color.dsh_bg_card), 16, colorRes(R.color.dsh_accent_stroke))
+            }
+            val title = note.optString("title", "未命名笔记").ifBlank { "未命名笔记" }
+            val body = note.optString("body", "")
+            val cat = note.optString("category", "").trim()
+            val pinned = note.optBoolean("isPinned", false)
+            val updated = note.optLong("updatedAt", note.optLong("createdAt", 0L))
+
+            card.addView(TextView(ctx()).apply {
+                text = (if (pinned) "📌 " else "") + title
+                textSize = 15f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setTextColor(colorRes(R.color.dsh_text_primary))
+            })
+            val metaParts = mutableListOf<String>()
+        if (cat.isNotEmpty()) metaParts.add("分类：$cat")
+        if (updated > 0) metaParts.add(fmt.format(java.util.Date(updated)))
+        val meta = metaParts.joinToString(" · ")
+            if (meta.isNotEmpty()) {
+                card.addView(TextView(ctx()).apply {
+                    text = meta
+                    textSize = 11.5f
+                    setTextColor(colorRes(R.color.dsh_text_faint))
+                    setPadding(0, dp(4), 0, 0)
+                })
+            }
+            if (body.isNotBlank()) {
+                card.addView(TextView(ctx()).apply {
+                    text = if (body.length > 90) body.substring(0, 90) + "…" else body
+                    textSize = 13f
+                    setTextColor(colorRes(R.color.dsh_text_secondary))
+                    setPadding(0, dp(6), 0, 0)
+                })
+            }
+
+            val actions = LinearLayout(ctx()).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, dp(10), 0, 0)
+            }
+            actions.addView(pill("编辑", false) { showNoteEditor(note.optString("id", "")) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            actions.addView(pill("删除", false) { confirmDeleteNote(note.optString("id", "")) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(8) })
+            card.addView(actions)
+
+            notesListContainer.addView(card, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) })
+        }
+    }
+
+    private fun ctx() = this@SettingsActivity
+
+    private fun showNoteEditor(noteId: String?) {
+        val list = readNotesList()
+        val existing = if (noteId.isNullOrBlank()) null else list.find { it.optString("id") == noteId }
+        val titleEt = EditText(ctx()).apply {
+            hint = "标题"
+            setText(existing?.optString("title", "") ?: "")
+            setTextColor(colorRes(R.color.dsh_text_input))
+            setHintTextColor(colorRes(R.color.dsh_text_faint))
+        }
+        val catEt = EditText(ctx()).apply {
+            hint = "分类（可选）"
+            setText(existing?.optString("category", "") ?: "")
+            setTextColor(colorRes(R.color.dsh_text_input))
+            setHintTextColor(colorRes(R.color.dsh_text_faint))
+        }
+        val bodyEt = EditText(ctx()).apply {
+            hint = "正文"
+            setText(existing?.optString("body", "") ?: "")
+            minLines = 5
+            gravity = Gravity.TOP
+            setTextColor(colorRes(R.color.dsh_text_input))
+            setHintTextColor(colorRes(R.color.dsh_text_faint))
+        }
+        val pinSw = Switch(ctx()).apply {
+            text = "置顶"
+            isChecked = existing?.optBoolean("isPinned", false) ?: false
+        }
+        val box = LinearLayout(ctx()).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), 0)
+            addView(titleEt)
+            addView(catEt)
+            addView(bodyEt)
+            addView(pinSw)
+        }
+        AppDialogBuilder(ctx())
+            .setTitle(if (existing == null) "新增笔记" else "编辑笔记")
+            .setView(box)
+            .setPositiveButton("保存") { _, _ ->
+                val title = titleEt.text.toString().trim().ifEmpty { "未命名笔记" }
+                val body = bodyEt.text.toString()
+                val cat = catEt.text.toString().trim().ifEmpty { null }
+                val now = System.currentTimeMillis()
+                val newList = readNotesList()
+                if (existing == null) {
+                    val obj = JSONObject()
+                        .put("id", "note-${now.toString(36)}-${(Math.random() * 100000).toInt().toString(36)}")
+                        .put("title", title)
+                        .put("body", body)
+                        .put("category", cat)
+                        .put("isPinned", pinSw.isChecked)
+                        .put("isArchived", false)
+                        .put("todoId", JSONObject.NULL)
+                        .put("createdAt", now)
+                        .put("updatedAt", now)
+                    newList.add(obj)
+                } else {
+                    val idx = newList.indexOfFirst { it.optString("id") == noteId }
+                    if (idx >= 0) {
+                        val obj = newList[idx]
+                        obj.put("title", title)
+                        obj.put("body", body)
+                        obj.put("category", cat ?: JSONObject.NULL)
+                        obj.put("isPinned", pinSw.isChecked)
+                        obj.put("updatedAt", now)
+                        newList[idx] = obj
+                    }
+                }
+                if (!saveNotesList(newList)) {
+                    Toast.makeText(ctx(), "保存失败", Toast.LENGTH_SHORT).show()
+                } else {
+                    refreshNotesList()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun confirmDeleteNote(noteId: String) {
+        if (noteId.isBlank()) return
+        AppDialogBuilder(ctx())
+            .setTitle("删除笔记")
+            .setMessage("确定删除这条笔记吗？")
+            .setPositiveButton("删除") { _, _ ->
+                val newList = readNotesList().filter { it.optString("id") != noteId }
+                if (!saveNotesList(newList)) {
+                    Toast.makeText(ctx(), "删除失败", Toast.LENGTH_SHORT).show()
+                } else {
+                    refreshNotesList()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    // ============================================================ 待办（与桌宠气泡 /todos 同源，展示在提醒 tab）
+
+    private fun readTodosList(): MutableList<JSONObject> {
+        val raw = Store.readTodos(this)
+        if (raw.isBlank()) return mutableListOf()
+        return try {
+            val obj = JSONObject(raw)
+            val arr = obj.optJSONArray("todos") ?: JSONArray()
+            val out = mutableListOf<JSONObject>()
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { out.add(it) }
+            out
+        } catch (_: Exception) {
+            try {
+                val arr = JSONArray(raw)
+                val out = mutableListOf<JSONObject>()
+                for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { out.add(it) }
+                out
+            } catch (_: Exception) { mutableListOf() }
+        }
+    }
+
+    private fun saveTodosList(list: List<JSONObject>): Boolean {
+        val arr = JSONArray()
+        for (o in list) arr.put(o)
+        val obj = JSONObject().put("version", 1).put("todos", arr)
+        val ok = Store.writeTodos(this, obj.toString())
+        if (ok) PetService.instance?.reloadConfig()
+        return ok
+    }
+
+    /** 待办变更后重刷整个提醒列表（待办已并入其中）。 */
+    private fun refreshTodoList() {
+        if (::reminderListContainer.isInitialized) refreshReminderList()
+    }
+
+    /** 待办条目视图（与提醒同一列表、同一卡片风格）。 */
+    private fun buildTodoItemView(todo: JSONObject, fmt: SimpleDateFormat): View {
+        val ctx = this@SettingsActivity
+        val done = todo.optBoolean("done", false)
+        val title = todo.optString("text", "").ifBlank { "(空待办)" }
+        val dueAt = todo.optLong("dueAt", 0L)
+        val overdue = !done && dueAt in 1..System.currentTimeMillis()
+        val card = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = roundRect(colorRes(R.color.dsh_bg_card), 20, colorRes(R.color.dsh_accent_stroke))
+        }
+        if (overdue) {
+            card.background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = dp(20).toFloat()
+                setColor(colorRes(R.color.dsh_bg_card))
+                setStroke(dp(1), colorRes(R.color.dsh_danger))
+            }
+        }
+        val headRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val id = todo.optString("id", "")
+        val box = CheckBox(ctx).apply {
+            isChecked = done
+            buttonTintList = android.content.res.ColorStateList.valueOf(
+                if (done) colorRes(R.color.dsh_text_faint) else colorRes(R.color.dsh_accent))
+            setPadding(0, 0, 0, 0)
+            minimumWidth = 0
+            minWidth = 0
+            // 勾选/取消都要二次确认：先问，再写盘，避免列表里误触改状态
+            setOnClickListener {
+                isChecked = done // 先回弹，确认后才真正改
+                confirmToggleTodo(id, todo.optString("text", ""))
+            }
+        }
+        headRow.addView(box, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        headRow.addView(TextView(ctx).apply {
+            this.text = title
+            textSize = 15f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setTextColor(if (done) colorRes(R.color.dsh_text_faint) else colorRes(R.color.dsh_text_primary))
+            paintFlags = if (done) Paint.STRIKE_THRU_TEXT_FLAG else 0
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(6), 0, 0, 0)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        headRow.addView(TextView(ctx).apply {
+            this.text = when {
+                done -> "已完成"
+                overdue -> "已到点"
+                dueAt > 0L -> "待办"
+                else -> "待办"
+            }
+            textSize = 11f
+            setTextColor(
+                when {
+                    done -> colorRes(R.color.dsh_text_faint)
+                    overdue -> colorRes(R.color.dsh_danger)
+                    else -> colorRes(R.color.dsh_accent)
+                }
+            )
+            setPadding(dp(6), dp(1), dp(6), dp(1))
+            background = roundRect(colorRes(R.color.dsh_accent_soft), 8, 0)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(8) })
+        card.addView(headRow)
+
+        val metaRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        metaRow.addView(TextView(ctx).apply {
+            this.text = when {
+                dueAt > 0L -> "到期：" + fmt.format(java.util.Date(dueAt))
+                else -> "无到期时间"
+            }
+            textSize = 12.5f
+            setTextColor(colorRes(R.color.dsh_text_hint))
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        if (dueAt > 0L && !done) {
+            val cd = TextView(ctx).apply {
+                setText(countdownText(dueAt))
+                textSize = 12.5f
+                setTextColor(colorRes(R.color.dsh_text_hint))
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            }
+            metaRow.addView(cd, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(10) })
+            countdownLabels.add(cd)
+            countdownTargets.add(dueAt)
+        }
+        card.addView(metaRow)
+
+        // ===== 与提醒项同一套交互：左滑露出「编辑 + 删除」+ 长按弹编辑窗 =====
+        val row = SwipeRowLayout(ctx)
+        val editBtn = Button(ctx).apply {
+            text = "编辑"
+            textSize = 12f
+            isAllCaps = false
+            stateListAnimator = null
+            setTextColor(Color.WHITE)
+            background = roundRect(colorRes(R.color.dsh_accent), 10, 0)
+            setOnClickListener {
+                row.closeSwipe()
+                showTodoEditor(id)
+            }
+        }
+        val delBtn = Button(ctx).apply {
+            text = "删除"
+            textSize = 12f
+            isAllCaps = false
+            stateListAnimator = null
+            setTextColor(Color.WHITE)
+            background = roundRect(colorRes(R.color.dsh_danger), 10, 0)
+            setOnClickListener {
+                row.closeSwipe()
+                confirmDeleteTodo(id)
+            }
+        }
+        val actionBar = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(editBtn, LinearLayout.LayoutParams(
+                dp(60), ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(delBtn, LinearLayout.LayoutParams(
+                dp(60), ViewGroup.LayoutParams.MATCH_PARENT).apply { leftMargin = dp(5) })
+        }
+        (card.layoutParams as? ViewGroup.MarginLayoutParams)?.let { it.topMargin = 0 }
+        row.bind(card, actionBar, dp(125))
+        row.onLongPress = { showTodoEditor(id) }
+        return row
+    }
+
+    /** 勾选/取消待办的二次确认：确认后才真正改状态（列表里的方格是最容易误触的地方）。 */
+    private fun confirmToggleTodo(id: String, text: String) {
+        if (id.isBlank()) return
+        val done = readTodosList().find { it.optString("id") == id }?.optBoolean("done", false) ?: false
+        val label = text.ifBlank { "这条待办" }
+        AppDialogBuilder(ctx())
+            .setTitle(if (done) "标记为未完成" else "标记为完成")
+            .setMessage(if (done) "把「$label」改回未完成？" else "把「$label」标记为已完成？到点提醒会一并取消。")
+            .setPositiveButton(if (done) "改回未完成" else "标记完成") { _, _ -> toggleTodoDone(id) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun toggleTodoDone(id: String) {
+        if (id.isBlank()) return
+        val list = readTodosList()
+        val idx = list.indexOfFirst { it.optString("id") == id }
+        if (idx < 0) return
+        val o = list[idx]
+        val now = System.currentTimeMillis()
+        val done = !o.optBoolean("done", false)
+        o.put("done", done)
+        o.put("updatedAt", now)
+        o.put("completedAt", if (done) now else JSONObject.NULL)
+        if (!done) o.put("lastRemindedAt", JSONObject.NULL)
+        list[idx] = o
+        if (saveTodosList(list)) refreshTodoList() else Toast.makeText(ctx(), "保存失败", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showTodoEditor(todoId: String?) {
+        val list = readTodosList()
+        val existing = if (todoId.isNullOrBlank()) null else list.find { it.optString("id") == todoId }
+        val textEt = EditText(ctx()).apply {
+            hint = "待办内容"
+            textSize = 14f
+            setSingleLine(true)
+            setText(existing?.optString("text", "") ?: "")
+            setTextColor(colorRes(R.color.dsh_text_input))
+            setHintTextColor(colorRes(R.color.dsh_text_input_hint))
+            background = roundRect(colorRes(R.color.dsh_input_bg), 12, colorRes(R.color.dsh_accent_stroke))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        // 到期时间：与「添加提醒」同一个时间轮（年月日时分秒，松手吸附），不再手打字符串
+        val dueLdt = java.time.Instant.ofEpochMilli(existing?.optLong("dueAt", 0L) ?: 0L)
+            .atZone(java.time.ZoneId.systemDefault()).toLocalDateTime()
+        val wheel = TimeWheelView(ctx()).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(200))
+            setPicked(dueLdt.year, dueLdt.monthValue, dueLdt.dayOfMonth, dueLdt.hour, dueLdt.minute, dueLdt.second)
+        }
+        val clearDueBtn = pill("清除到期时间", false) {}
+        val dueLabel = TextView(ctx()).apply {
+            text = "到期时间（可选）"
+            textSize = 12.5f
+            setTextColor(colorRes(R.color.dsh_text_hint))
+            setPadding(0, dp(14), 0, dp(8))
+        }
+        val box = LinearLayout(ctx()).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, 0)
+            addView(TextView(ctx()).apply {
+                text = "内容"
+                textSize = 12.5f
+                setTextColor(colorRes(R.color.dsh_text_hint))
+                setPadding(0, 0, 0, dp(8))
+            })
+            addView(textEt, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(dueLabel)
+            addView(wheel, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(200)))
+            addView(clearDueBtn, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(12)
+                })
+        }
+        var dueCleared = existing == null || existing.optLong("dueAt", 0L) <= 0L
+        clearDueBtn.setOnClickListener {
+            dueCleared = true
+            clearDueBtn.text = "已清除（保存后无到期时间）"
+        }
+        wheel.setOnTouchListener { _, _ ->
+            if (dueCleared) {
+                dueCleared = false
+                clearDueBtn.text = "清除到期时间"
+            }
+            false
+        }
+        AppDialogBuilder(ctx())
+            .setTitle(if (existing == null) "新增待办" else "编辑待办")
+            .setView(box)
+            .setPositiveButton("保存") { _, _ ->
+                val text = textEt.text.toString().trim()
+                if (text.isEmpty()) {
+                    Toast.makeText(ctx(), "内容不能为空", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val dueAt = if (dueCleared) null else wheel.picked().toEpochMilli()
+                val now = System.currentTimeMillis()
+                val newList = readTodosList()
+                if (existing == null) {
+                    val obj = JSONObject()
+                        .put("id", "todo-${now.toString(36)}-${(Math.random() * 100000).toInt().toString(36)}")
+                        .put("text", text)
+                        .put("dueAt", dueAt ?: JSONObject.NULL)
+                        .put("done", false)
+                        .put("createdAt", now)
+                        .put("updatedAt", now)
+                        .put("completedAt", JSONObject.NULL)
+                        .put("lastRemindedAt", JSONObject.NULL)
+                    newList.add(obj)
+                } else {
+                    val idx = newList.indexOfFirst { it.optString("id") == todoId }
+                    if (idx >= 0) {
+                        val obj = newList[idx]
+                        obj.put("text", text)
+                        obj.put("dueAt", dueAt ?: JSONObject.NULL)
+                        obj.put("updatedAt", now)
+                        // 到期时间改了：清掉“已提醒”戳，闹钟重挂后还能再响一次
+                        obj.put("lastRemindedAt", JSONObject.NULL)
+                        newList[idx] = obj
+                    }
+                }
+                if (!saveTodosList(newList)) Toast.makeText(ctx(), "保存失败", Toast.LENGTH_SHORT).show()
+                else refreshTodoList()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun confirmDeleteTodo(id: String) {
+        if (id.isBlank()) return
+        AppDialogBuilder(ctx())
+            .setTitle("删除待办")
+            .setMessage("确定删除这条待办吗？")
+            .setPositiveButton("删除") { _, _ ->
+                val newList = readTodosList().filter { it.optString("id") != id }
+                // 同时解绑关联笔记的 todoId（与气泡侧语义一致：笔记保留）
+                val notes = readNotesList()
+                var changed = false
+                for (n in notes) {
+                    if (n.optString("todoId", "") == id) { n.put("todoId", JSONObject.NULL); changed = true }
+                }
+                if (changed) saveNotesList(notes)
+                if (!saveTodosList(newList)) Toast.makeText(ctx(), "删除失败", Toast.LENGTH_SHORT).show()
+                else { refreshTodoList(); if (::notesListContainer.isInitialized) refreshNotesList() }
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     // ============================================================ 提醒 tab（备忘 / 计划）
@@ -820,8 +1616,11 @@ class SettingsActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(12), 0, 0)
-            addView(pill("＋ 新增", true) { showAddReminderDialog() },
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.6f))
+            addView(pill("＋ 提醒", true) { showAddReminderDialog() },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f))
+            addView(pill("＋ 待办", false) { showTodoEditor(null) },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { leftMargin = dp(8) })
             addView(pill("导入", false) { importReminders() },
                 LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                     .apply { leftMargin = dp(8) })
@@ -939,6 +1738,19 @@ class SettingsActivity : AppCompatActivity() {
         root.addView(reminderEmptyHost)
         reminderListContainer = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         root.addView(reminderListContainer)
+
+        // 待办区块并入提醒列表：列表头/分组由 refreshReminderList + refreshTodoList 统一渲染
+        todoEmpty = TextView(ctx).apply {
+            text = ""
+            textSize = 14f
+            setTextColor(colorRes(R.color.dsh_text_faint))
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(12), dp(24), 0)
+            visibility = View.GONE
+        }
+        root.addView(todoEmpty)
+        todoListContainer = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(todoListContainer)
         return root
     }
 
@@ -955,69 +1767,79 @@ class SettingsActivity : AppCompatActivity() {
         countdownTargets.clear()
         main.removeCallbacks(cdTick)
         val all = Reminder.load(Store.readReminders(this))
+        val todos = readTodosList()
         val q = reminderQuery.trim().lowercase()
         val list = if (q.isEmpty()) all else all.filter { r ->
             r.title.lowercase().contains(q) ||
                 r.tags.any { it.lowercase().contains(q) } ||
                 r.steps.any { it.text.lowercase().contains(q) }
         }
+        val shownTodos = if (q.isEmpty()) todos else todos.filter { t ->
+            t.optString("text", "").lowercase().contains(q)
+        }
         reminderListContainer.removeAllViews()
+        val emptyNow = list.isEmpty() && shownTodos.isEmpty()
         reminderEmpty.text = when {
-            all.isEmpty() -> "还没有提醒或计划，点上方「＋ 新增」建一个。"
-            list.isEmpty() -> "没有匹配「$q」的提醒。"
+            all.isEmpty() && todos.isEmpty() -> "还没有提醒或待办，点上方「＋ 提醒」或「＋ 待办」建一个。"
+            emptyNow -> "没有匹配「$q」的内容。"
             else -> ""
         }
-        val emptyNow = list.isEmpty()
         reminderEmpty.visibility = if (emptyNow) View.VISIBLE else View.GONE
         reminderEmptyHost?.visibility = if (emptyNow) View.VISIBLE else View.GONE
         val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
         val now = System.currentTimeMillis()
 
-        // 三组：逾期（pending 已过点） / 待触发 / 已完成
-        val overdue = ArrayList<Reminder>()
-        val upcoming = ArrayList<Reminder>()
-        val doneList = ArrayList<Reminder>()
+        // 统一条目：提醒（Reminder）与待办（todos.json）同属「到点提醒」一类，
+        // 放进同一个列表、同一套分组（已到点 / 接下来 / 已完成），不再各立一个列表头。
+        data class Row(
+            val timeMs: Long,
+            val done: Boolean,
+            val overdue: Boolean,
+            val title: String,
+            val reminder: Reminder?,
+            val todo: JSONObject?,
+        )
+        val rows = ArrayList<Row>()
         for (r in list) {
-            when {
-                r.status == Reminder.STATUS_DONE -> doneList.add(r)
-                r.timeMs in 1..now && r.status == Reminder.STATUS_PENDING -> overdue.add(r)
-                else -> upcoming.add(r)
-            }
+            val done = r.status == Reminder.STATUS_DONE
+            val overdue = !done && r.timeMs in 1..now && r.status == Reminder.STATUS_PENDING
+            rows.add(Row(r.timeMs, done, overdue, r.title, r, null))
         }
-
-        // 组内排序（分组语义不变：逾期置顶 / 接下来 / 已完成折叠）
-        val cmp: Comparator<Reminder> = when (reminderSort) {
+        for (t in shownTodos) {
+            val done = t.optBoolean("done", false)
+            val due = t.optLong("dueAt", 0L)
+            val overdue = !done && due in 1..now
+            rows.add(Row(due, done, overdue, t.optString("text", ""), null, t))
+        }
+        val cmp: Comparator<Row> = when (reminderSort) {
             "time_desc" -> compareByDescending { it.timeMs }
             "title" -> compareBy { it.title.lowercase() }
             else -> compareBy { it.timeMs }
         }
-        overdue.sortWith(cmp)
-        upcoming.sortWith(cmp)
-        doneList.sortWith(cmp)
+        val overdueRows = rows.filter { it.overdue }.sortedWith(cmp)
+        val upcomingRows = rows.filter { !it.overdue && !it.done }.sortedWith(cmp)
+        val doneRows = rows.filter { it.done }.sortedWith(cmp)
 
-        fun addItem(r: Reminder) {
-            val item = buildReminderItemView(r, fmt)
+        fun addRow(row: Row) {
+            val item: View = if (row.reminder != null) buildReminderItemView(row.reminder, fmt) else buildTodoItemView(row.todo!!, fmt)
             reminderListContainer.addView(item, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(8) })
         }
 
-        // 逾期组（标题 + 条目）
-        if (overdue.isNotEmpty()) {
-            reminderListContainer.addView(groupHeader("已到点 · ${overdue.size}", colorRes(R.color.dsh_danger)))
-            overdue.forEach { addItem(it) }
+        if (overdueRows.isNotEmpty()) {
+            reminderListContainer.addView(groupHeader("已到点 · ${overdueRows.size}", colorRes(R.color.dsh_danger)))
+            overdueRows.forEach { addRow(it) }
         }
-        // 待触发 / 进行中
-        if (upcoming.isNotEmpty()) {
-            if (overdue.isNotEmpty()) {
-                reminderListContainer.addView(groupHeader("接下来", colorRes(R.color.dsh_section_title)))
+        if (upcomingRows.isNotEmpty()) {
+            if (overdueRows.isNotEmpty()) {
+                reminderListContainer.addView(groupHeader("接下来 · ${upcomingRows.size}", colorRes(R.color.dsh_section_title)))
             }
-            upcoming.forEach { addItem(it) }
+            upcomingRows.forEach { addRow(it) }
         }
-        // 已完成（折叠）
-        if (doneList.isNotEmpty()) {
+        if (doneRows.isNotEmpty()) {
             val header = groupHeader(
-                "已完成 · ${doneList.size}" + if (doneGroupExpanded) "" else "（点开查看）",
+                "已完成 · ${doneRows.size}" + if (doneGroupExpanded) "" else "（点开查看）",
                 colorRes(R.color.dsh_text_faint),
             )
             header.setOnClickListener {
@@ -1025,11 +1847,10 @@ class SettingsActivity : AppCompatActivity() {
                 refreshReminderList()
             }
             reminderListContainer.addView(header)
-            if (doneGroupExpanded) doneList.forEach { addItem(it) }
+            if (doneGroupExpanded) doneRows.forEach { addRow(it) }
         }
 
         main.postDelayed({ ReminderScheduler.armAll(this@SettingsActivity) }, 200L)
-        // 数据变了→同步刷新桌面小组件（没放置时直接 return，开销可忽略）
         try { ReminderWidgetProvider.refresh(this) } catch (e: Exception) { }
         if (countdownLabels.isNotEmpty()) main.postDelayed(cdTick, 1000L)
     }
@@ -1378,6 +2199,7 @@ class SettingsActivity : AppCompatActivity() {
             setTextColor(colorRes(R.color.dsh_text_hint))
             setPadding(0, 0, 0, dp(14))
         }
+        var refreshPaint: (() -> Unit)? = null
         fun makePicker(init: Int) = android.widget.NumberPicker(ctx).apply {
             minValue = 0
             maxValue = 23
@@ -1385,14 +2207,24 @@ class SettingsActivity : AppCompatActivity() {
             value = init.coerceIn(0, 23)
             setFormatter { v -> String.format("%02d:00", v) }
             descendantFocusability = android.widget.NumberPicker.FOCUS_BLOCK_DESCENDANTS
-            // 暗色模式：NumberPicker 内部文字是默认黑，需要逐个子 View 刷成主题色
-            post {
+            // 暗色模式：NumberPicker 内部文字默认是黑色，要逐个刷成主题色。
+            // 只在 post{} 刷一次不够：内部滚轮 EditText 是布局后才创建的，首帧仍是默认色，
+            // 用户看到「当前值没颜色、滚一下才显示」。改成每次布局/值变化都刷。
+            val paint = {
                 val color = colorRes(R.color.dsh_text_primary)
                 for (i in 0 until childCount) {
                     val c = getChildAt(i)
                     if (c is TextView) c.setTextColor(color)
                 }
             }
+            paint()
+            post { paint() }
+            // 内部滚轮的 EditText 在首次测量后才建好：值一变就再刷一次，
+            // 否则首帧仍是系统默认黑（用户看到「当前值没颜色，滚一下才显示」）。
+            // 注：setOnValueChangedListener 只能持一个监听器，这里用 tag 挂上，
+            // 外层 syncPreview 的监听器另行 setOnValueChangedListener 后会覆盖它，
+            // 所以改为每次值变时由外层统一调用 refreshPaint()。
+            refreshPaint = { post { paint() } }
         }
         val startPicker = makePicker(Store.prefInt(ctx, "quietStart", 23))
         val endPicker = makePicker(Store.prefInt(ctx, "quietEnd", 7))
@@ -1414,8 +2246,8 @@ class SettingsActivity : AppCompatActivity() {
                 startPicker.value, endPicker.value,
             )
         }
-        startPicker.setOnValueChangedListener { _, _, _ -> syncPreview() }
-        endPicker.setOnValueChangedListener { _, _, _ -> syncPreview() }
+        startPicker.setOnValueChangedListener { _, _, _ -> syncPreview(); refreshPaint?.invoke() }
+        endPicker.setOnValueChangedListener { _, _, _ -> syncPreview(); refreshPaint?.invoke() }
 
         val card = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
@@ -1485,6 +2317,11 @@ class SettingsActivity : AppCompatActivity() {
         )
         dlg.window?.setBackgroundDrawable(ColorDrawable(0x00000000.toInt()))
         cancelBtn.setOnClickListener { dlg.dismiss() }
+        // 弹窗真正上屏后（内部滚轮已建好）再刷一次文字色，避免首帧默认黑
+        dlg.setOnShowListener {
+            startPicker.post { refreshPaint?.invoke() }
+            endPicker.post { refreshPaint?.invoke() }
+        }
         saveBtn.setOnClickListener {
             Store.prefSetInt(ctx, "quietStart", startPicker.value)
             Store.prefSetInt(ctx, "quietEnd", endPicker.value)
@@ -1673,7 +2510,7 @@ class SettingsActivity : AppCompatActivity() {
                     setPadding(dp(6), dp(1), dp(6), dp(1))
                     background = roundRect(colorRes(R.color.dsh_success_bg), 8, 0)
                     setOnClickListener {
-                        android.app.AlertDialog.Builder(ctx)
+                        AppDialogBuilder(ctx)
                             .setMessage("把这 ${plan.steps.size} 个步骤全部勾完？")
                             .setPositiveButton("全部完成") { _, _ ->
                                 ReminderScheduler.markAllStepsDone(ctx, r.id)
@@ -2736,6 +3573,18 @@ private fun addReminder(r: Reminder) {
      * 只是看一眼没授权，按钮也不会有任何变化。现在统一走这里：无论授权与否都能点，
      * 进去之后改完返回，onResume + 800ms 轮询会把按钮颜色和文案改过来。
      */
+    /** 跳系统无障碍设置页：开启 PetA11yService 后渲染窗切到可信覆盖层，可 100% 不透明。 */
+    private fun openA11ySettings() {
+        try {
+            val i = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(i)
+            Toast.makeText(this, "请找到「蓝色大肥鱼」并开启，然后返回即可 100% 不透明", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "无法打开无障碍设置：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun openOverlaySettings() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         val direct = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
@@ -2926,69 +3775,7 @@ private fun addReminder(r: Reminder) {
     private val saveUiRunnable = Runnable { persistUi() }
     private val saveAiRunnable = Runnable { saveAiSettings(true) }
 
-    /**
-     * 完全体模式开关。
-     *
-     * 打开后窗口改用无障碍覆盖层（TYPE_ACCESSIBILITY_OVERLAY），不再受 Android 12+
-     * 「不可信触摸遮挡」限制：透明度可以真到 100%，桌面照常可点。
-     * 前置条件是系统设置里的无障碍服务必须开启，所以这里顺手把用户送到那个页面。
-     */
-    private fun onTrustedChanged(checked: Boolean) {
-        // 只改 ui-settings.json 里的一个字段，其他偏好原样保留
-        val obj = try {
-            JSONObject(Store.readUiSettings(this))
-        } catch (e: Exception) {
-            JSONObject()
-        }
-        obj.put("trustedOverlay", checked)
-        Store.writeUiSettings(this, obj.toString())
-        refreshTrustedUi()
-        // 窗口类型 addView 之后改不了，必须重建（宠物会回到默认位置）
-        PetService.instance?.requestRebuild()
-        if (checked && !PetA11yService.isEnabled()) {
-            Toast.makeText(this, "还需在系统设置里开启「${getString(R.string.app_name)}」无障碍服务", Toast.LENGTH_LONG).show()
-            try {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            } catch (e: Exception) {
-                Log.w("dsh-pet", "打开无障碍设置失败：${e.message}")
-            }
-        }
-    }
 
-    /** 刷新完全体模式的说明文案 + 透明度量程（开关或无障碍状态一变就得重算） */
-    private fun refreshTrustedUi() {
-        if (!::trustedSwitch.isInitialized) return
-        val requested = trustedRequested()
-        val enabled = PetA11yService.isEnabled()
-        val active = requested && enabled
-        if (trustedSwitch.isChecked != requested) {
-            val old = loading
-            loading = true
-            trustedSwitch.isChecked = requested
-            loading = old
-        }
-        val appName = getString(R.string.app_name)
-        trustedHint.text = when {
-            active -> "已生效：窗口是无障碍覆盖层，透明度可到 100%，桌面照常可点。"
-            requested && !enabled -> "开关已打开，但无障碍服务还没开。去系统设置 → 无障碍 → 已下载的服务，找到「$appName」并开启。"
-            else -> "打开后可把透明度拉到 100% 且不影响桌面点击。需要开启系统无障碍服务（不读屏、不注入事件）。"
-        }
-        // 量程变了：按当前实际透明度反推滑块位置，别让数字自己跳
-        val max = opacityMax
-        val clamped = opacityValue.coerceIn(opacityMin, max)
-        val oldLoading = loading
-        loading = true
-        opacitySeek.progress =
-            Math.round((clamped - opacityMin) / (max - opacityMin) * 100).toInt().coerceIn(0, 100)
-        loading = oldLoading
-        opacityValue = clamped
-        updateValueLabels()
-        opacityHint?.text = if (active) {
-            "完全体模式已生效：100% 不透明也不影响桌面点击。"
-        } else {
-            "上限 ${Math.round(max * 100)}% 是系统限制：Android 12 起窗口再高会被判为遮挡桌面，桌面点击会被直接丢弃。打开下面的「完全体模式」可解除。"
-        }
-    }
 
     private fun onUiChanged() {
         updateValueLabels()
@@ -3013,7 +3800,6 @@ private fun addReminder(r: Reminder) {
         }
         val ratio = j.optDouble("sizeRatio", 0.42).coerceIn(sizeMin, sizeMax)
         sizeSeek.progress = Math.round((ratio - sizeMin) / (sizeMax - sizeMin) * 100).toInt().coerceIn(0, 100)
-        trustedSwitch.isChecked = j.optBoolean("trustedOverlay", false)
         opacityValue = j.optDouble("opacity", 1.0).coerceIn(opacityMin, opacityMax)
         opacitySeek.progress =
             Math.round((opacityValue - opacityMin) / (opacityMax - opacityMin) * 100).toInt().coerceIn(0, 100)
@@ -3028,8 +3814,14 @@ private fun addReminder(r: Reminder) {
         }
         sayingsEdit.setText(lines.joinToString("\n"))
         sayingsCombineSwitch.isChecked = j.optBoolean("sayingsCombine", false)
-        // 量程/文案取决于开关与无障碍状态，统一在这里刷一次
-        refreshTrustedUi()
+        val max = opacityMax
+        val sysMax = systemOpacityMax()
+        opacityHint?.text = if (sysMax >= 0.99) {
+            "透明度可调到 100%（已启用不透明模式）。"
+        } else {
+            "普通悬浮窗受系统遮挡限制，实际上限约 ${Math.round(sysMax * 100)}%。开启「100% 不透明模式」（无障碍）后可到 100%。"
+        }
+        opacityA11yBtn?.text = if (PetA11yService.isEnabled()) "100% 不透明模式 · 已开启" else "开启 100% 不透明模式"
     }
 
     private fun persistUi() {
@@ -3045,7 +3837,6 @@ private fun addReminder(r: Reminder) {
             .put("opacity", Math.round(op * 100) / 100.0)
             .put("clickSound", soundSwitch.isChecked)
             .put("petCount", countSeek.progress + 1)
-            .put("trustedOverlay", trustedSwitch.isChecked)
             .put("sayings", sayings)
             .put("sayingsCombine", sayingsCombineSwitch.isChecked)
         if (!Store.writeUiSettings(this, obj.toString())) {

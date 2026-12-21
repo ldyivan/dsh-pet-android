@@ -38,6 +38,20 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
             return
         }
         val id = intent.getStringExtra(EXTRA_ID) ?: return
+        // 气泡待办到点：转给 PetService 的待办触发路径（弹气泡 + 通知 + 写 lastRemindedAt）
+        if (intent.action == ACTION_TODO) {
+            Log.i("dsh-pet", "待办闹钟到点: $id → 拉起服务 fire")
+            val svc = Intent(context, PetService::class.java).apply {
+                action = PetService.ACTION_TODO_FIRE
+                putExtra(PetService.EXTRA_TODO_IDS, arrayOf(id))
+            }
+            try {
+                context.startForegroundService(svc)
+            } catch (e: Exception) {
+                context.startService(svc)
+            }
+            return
+        }
         Log.i("dsh-pet", "提醒闹钟到点: $id → 拉起服务 fire")
         val service = Intent(context, PetService::class.java).apply {
             action = PetService.ACTION_REMINDER_FIRE
@@ -54,6 +68,8 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         const val ACTION = "com.dsh.pet.action.REMINDER_ALARM"
         /** 通知「稍后提醒」按钮的广播。 */
         const val ACTION_SNOOZE = "com.dsh.pet.action.REMINDER_SNOOZE"
+        /** 气泡待办到点闹钟 */
+        const val ACTION_TODO = "com.dsh.pet.action.TODO_ALARM"
         const val EXTRA_ID = "reminder_id"
         const val EXTRA_SNOOZE_MIN = "snooze_min"
     }

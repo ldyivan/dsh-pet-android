@@ -3,12 +3,9 @@
 
 # 蓝色大肥鱼 · dsh-pet-android
 
-[![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](#使用方法)
-[![Kotlin](https://img.shields.io/badge/Kotlin-100%25-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)](#使用方法)
-[![License](https://img.shields.io/github/license/ldyivan/dsh-pet-android?style=for-the-badge&label=License)](#开源许可)
-[![Latest Release](https://img.shields.io/github/v/release/ldyivan/dsh-pet-android?style=for-the-badge&label=Release)](../../releases)
-[![All Releases Download](https://img.shields.io/github/downloads/ldyivan/dsh-pet-android/total?style=for-the-badge&label=Downloads)](../../releases)
-
+![Android](https://img.shields.io/badge/Android-9+-3DDC84?logo=android&logoColor=white)
+[![Latest Release](https://img.shields.io/github/release/ldyivan/dsh-pet-android.svg)](../../releases)
+[![All Releases Download](https://img.shields.io/github/downloads/ldyivan/dsh-pet-android/total.svg)](../../releases)
 
 把 [dsh-pet](https://github.com/PC2005-cloud/dsh-pet)（DSH 平台的桌面宠物插件）移植成独立 Android 应用：桌面上飘着一只会动、会说话、能拖拽的宠物。
 
@@ -49,13 +46,9 @@
 
 设置页「AI 对话」填 OpenAI 兼容接口的地址 / 模型 / API Key 即可聊天，回复以气泡显示。不填也能当普通桌宠用。
 
-### 6. 计划与提醒
+### 6. 完全体模式
 
-可以设定日程计划和提醒，到时间桌宠会弹出气泡提醒，避免自己忘记一些重要的事情。
-
-### 7. 完全体模式
-
-开启后透明度可以到 100% 且不影响桌面点击（需要授予无障碍权限）。切换会重建窗口，宠物位置回到默认。 
+开启后透明度可以到 100% 且不影响桌面点击（需要授予无障碍权限）。切换会重建窗口，宠物位置回到默认。
 
 
 ## 开源引用

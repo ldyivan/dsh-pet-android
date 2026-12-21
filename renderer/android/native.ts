@@ -30,6 +30,8 @@ export interface NativeApi {
   setPetHidden(hidden: boolean): void;
   /** 日志（adb logcat，tag=dsh-pet） */
   log(msg: string): void;
+  /** 长按菜单开关：菜单弹出/关闭时告诉原生（菜单外点击逐级收起） */
+  setMenuOpen(open: boolean): void;
   /** 轻触觉反馈（长按菜单打开时） */
   haptic(): void;
   /** 打开原生设置页 */
@@ -40,6 +42,12 @@ export interface NativeApi {
    * 输入框聚焦/失焦时由 host.ts 回调这里。
    */
   setFocusMode(on: boolean): void;
+  /** Android 原生截图（对话附图）：异步，返回请求 id；结果回调 window.__dshScreenshotResult(id,json)。 */
+  captureScreenshot(): string;
+  /** Android 原生语音听写（对话麦克风）：异步，返回请求 id；结果回调 window.__dshSpeechResult(id,json)。 */
+  startSpeechInput(): string;
+  /** 停止语音听写。 */
+  stopSpeechInput(): void;
 }
 
 declare global {
@@ -64,8 +72,12 @@ const stub: NativeApi = {
   setPetHidden: () => {},
   log: (m: string) => console.log('[dsh-pet] ' + m),
   haptic: () => {},
+  setMenuOpen: () => {},
   openSettings: () => {},
   setFocusMode: () => {},
+  captureScreenshot: () => JSON.stringify({ ok: false, reason: 'unsupported', message: '原生桥不可用' }),
+  startSpeechInput: () => JSON.stringify({ ok: false, reason: 'unsupported', message: '原生桥不可用' }),
+  stopSpeechInput: () => {},
 };
 
 export const native: NativeApi = new Proxy({} as NativeApi, {

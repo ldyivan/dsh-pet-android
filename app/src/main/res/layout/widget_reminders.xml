@@ -23,7 +23,7 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:includeFontPadding="false"
-            android:text="备忘录"
+            android:text="提醒 · 待办"
             android:textColor="@color/dsh_text_primary"
             android:textSize="15sp"
             android:textStyle="bold" />
@@ -62,7 +62,7 @@
         android:paddingTop="18dp"
         android:paddingEnd="16dp"
         android:paddingBottom="18dp"
-        android:text="暂无待办事项"
+        android:text="暂无提醒或待办"
         android:textColor="@color/dsh_text_faint"
         android:textSize="12sp" />
 

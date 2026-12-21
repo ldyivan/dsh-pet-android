@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.view.View
 import android.widget.RemoteViews
+import org.json.JSONArray
+import org.json.JSONObject
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -61,18 +63,60 @@ class ReminderWidgetProvider : AppWidgetProvider() {
             return text to overdue
         }
 
+        /** 小组件条目：提醒与气泡待办同属「到点提醒」一类，统一成一种行模型。 */
+        private data class WidgetItem(val title: String, val timeMs: Long)
+
+        /** 气泡待办（todos.json）：与提醒 tab 同一份数据，未完成且有到期时间的才算。 */
+        private fun loadTodoItems(context: Context): List<WidgetItem> {
+            val raw = try { Store.readTodos(context) } catch (e: Exception) { "" }
+            if (raw.isBlank()) return emptyList()
+            val out = ArrayList<WidgetItem>()
+            try {
+                val obj = JSONObject(raw)
+                val arr = obj.optJSONArray("todos") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    val t = arr.optJSONObject(i) ?: continue
+                    if (t.optBoolean("done", false)) continue
+                    val due = t.optLong("dueAt", 0L)
+                    if (due <= 0L) continue
+                    val text = t.optString("text", "").trim()
+                    if (text.isEmpty()) continue
+                    out.add(WidgetItem(text, due))
+                }
+            } catch (e: Exception) {
+                // 兼容旧格式：直接是数组
+                try {
+                    val arr = JSONArray(raw)
+                    for (i in 0 until arr.length()) {
+                        val t = arr.optJSONObject(i) ?: continue
+                        if (t.optBoolean("done", false)) continue
+                        val due = t.optLong("dueAt", 0L)
+                        if (due <= 0L) continue
+                        val text = t.optString("text", "").trim()
+                        if (text.isEmpty()) continue
+                        out.add(WidgetItem(text, due))
+                    }
+                } catch (_: Exception) { }
+            }
+            return out
+        }
+
         private fun buildViews(context: Context): RemoteViews {
             val rv = RemoteViews(context.packageName, R.layout.widget_reminders)
             rv.removeAllViews(R.id.widget_rows)
             val now = System.currentTimeMillis()
-            val all = try {
+            val reminders = try {
                 Reminder.load(Store.readReminders(context))
             } catch (e: Exception) {
                 emptyList()
             }
-            val pending = all.filter { it.status != Reminder.STATUS_DONE && it.timeMs > 0 }
-                .sortedBy { it.timeMs }
-            val items = pending.take(4)
+            // 提醒与气泡待办合并成同一份列表（与设置页「提醒」tab 的融合口径一致）：
+            // 只取未完成且有时间的，按时间升序，最多 4 条。
+            val pending: List<WidgetItem> =
+                reminders.filter { it.status != Reminder.STATUS_DONE && it.timeMs > 0 }
+                    .map { WidgetItem(it.title, it.timeMs) } +
+                    loadTodoItems(context)
+            val items = pending.sortedBy { it.timeMs }.take(4)
 
             rv.setTextViewText(
                 R.id.widget_count,

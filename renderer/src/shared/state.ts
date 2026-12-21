@@ -257,6 +257,30 @@ export function readLock(leaf: StateLeaf): LockState | null {
 }
 
 /**
+ * 睡觉叶子的形态：`{ sleeping: true, start, loop, end }` = 正在睡（三段名由宿主挑定），
+ *  `{ sleeping: false }` = 醒着。
+ */
+export type SleepState = { sleeping: true; start: string; loop: string; end: string } | { sleeping: false };
+
+/**
+ * 类型收窄：睡觉叶子 → SleepState（形状非法 → null，消费端跳过这一拍）。
+ *
+ * 这是状态不是指令：渲染端读它决定要不要睡，不往回写。三段名字由宿主挑定并一起写进叶子，
+ * 渲染端照此播「开始（一次）→ 循环（无限）→ 起来（一次）」——自己重新挑会让两端播到不同的一套。
+ * `sleeping: true` 却缺任何一段名 = 形状非法：宁可不睡（保持现状），也不要播一段不存在的动画。
+ */
+export function readSleep(leaf: StateLeaf): SleepState | null {
+  if (!leaf.data || typeof leaf.data !== 'object') return null;
+  const d = leaf.data as { sleeping?: unknown; start?: unknown; loop?: unknown; end?: unknown };
+  if (d.sleeping === false) return { sleeping: false };
+  if (d.sleeping !== true) return null;
+  for (const name of [d.start, d.loop, d.end]) {
+    if (typeof name !== 'string' || name === '') return null;
+  }
+  return { sleeping: true, start: d.start as string, loop: d.loop as string, end: d.end as string };
+}
+
+/**
  * 位置指令的运动模式（三选一）。**与 host/motion-cue.ts 的同名联合体是两份**——宿主不 import
  * src/shared（同 `Corner` 的处理方式），改动时两边要一起改。
  */

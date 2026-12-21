@@ -46,6 +46,8 @@ export interface MenuLeaf {
     | 'reload'
     | 'set-display'
     | 'hide-pet'
+    | 'sleep'
+    | 'wake'
     | 'third-party';
   /** set-display 的目标显示位置（与设置页「显示位置」下拉框同一套取值） */
   display?: PetDisplay;
@@ -75,6 +77,13 @@ export type MenuNode = MenuLeaf | MenuBranch;
  * （仅网页→浏览器里还在，仅桌面→桌面上还在，两者→两端都在）。设置页那条路在本菜单出现之前就是
  * 唯一入口，本菜单只是多加了一条更近的路，没有削弱任何既有能力。
  */
+/** 睡着时仍然放行的菜单动作：维护类、「叫醒它」本身，以及第三方菜单项。 */
+const SLEEP_ALLOWED_ACTIONS: readonly string[] = ['sleep', 'wake', 'home', 'set-display', 'reload', 'third-party'];
+
+/** 该菜单动作在睡着时是否放行（两端共用：对话弹窗、动作点播都是渲染端行为，宿主闸门拦不到）。 */
+export const isSleepAllowedAction = (action: string | undefined): boolean =>
+  action !== undefined && SLEEP_ALLOWED_ACTIONS.includes(action);
+
 export const displayMenuBranch = (): MenuBranch => ({
   label: '显示位置',
   children: [

@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -44,6 +45,7 @@ import android.widget.RemoteViews
 import androidx.webkit.WebViewAssetLoader
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 悬浮窗承载服务（桌宠常驻）。
@@ -67,43 +69,36 @@ import org.json.JSONObject
  */
 class PetService : Service() {
 
-    /**
-     * 窗口管理器。
+    /** 是否启用“100% 不透明模式”（无障碍可信覆盖层）。
      *
-     * **完全体模式下必须从无障碍服务取**：TYPE_ACCESSIBILITY_OVERLAY 的窗口要求添加时的
-     * Context 来自 AccessibilityService，用本服务自己的 Context 会被系统拒绝
-     * （见 PetA11yService 的注释）。
+     * 为什么需要它：Android 12+ 的 InputDispatcher 会对“另一个应用的不透明覆盖窗口”
+     * 做遮挡判定，alpha 超过 Settings.Global.maximum_obscuring_opacity_for_touch（默认 0.8）
+     * 时会把落到下层桌面上的触摸直接丢弃。普通 TYPE_APPLICATION_OVERLAY 窗口无法绕过；
+     * 只有系统白名单里的 trusted overlay（含 TYPE_ACCESSIBILITY_OVERLAY）不参与判定。
+     * 因此“100% 不透明”必须用无障碍服务的 Context 添加窗口——这是 Android 上唯一正规路径。
      */
-    private val wm: WindowManager
-        get() = windowHost().getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private fun trustedOverlayActive(): Boolean = PetA11yService.isEnabled()
 
-    /** 添加窗口用的 Context：完全体模式用无障碍服务，否则用自己 */
+    private val wm: WindowManager
+        get() = (windowHost().getSystemService(Context.WINDOW_SERVICE) as WindowManager)
+
+    /** 窗口宿主 Context：启用可信覆盖层时用无障碍服务实例（TYPE_ACCESSIBILITY_OVERLAY 必须由它添加）。 */
     private fun windowHost(): Context {
         val a11y = PetA11yService.instance
-        return if (trustedOverlayWanted() && a11y != null) a11y else this
+        return if (trustedOverlayActive() && a11y != null) a11y else this
     }
 
-    /** 设置页里的「完全体模式」开关（ui-settings.json 的 trustedOverlay） */
-    private fun trustedOverlayRequested(): Boolean = try {
-        JSONObject(Store.readUiSettings(this)).optBoolean("trustedOverlay", false)
-    } catch (e: Exception) {
-        false
-    }
-
-    /**
-     * 完全体模式是否真的生效：开关打开 + 无障碍已连接 + 上次添加窗口没被系统拒绝。
-     *
-     * 三个条件缺一不可——开关打开但没授权无障碍时仍是普通悬浮窗（否则 addView 直接抛异常，
-     * 桌宠就整只消失了），被 ROM 拒绝过一次也不再重试。
-     */
-    private fun trustedOverlayWanted(): Boolean =
-        trustedOverlayRequested() && PetA11yService.isEnabled() && !trustedOverlayDenied
-
-    /** 机型 / ROM 不允许无障碍覆盖层时置位，本次运行内不再重试（避免反复失败刷日志） */
-    @Volatile
-    private var trustedOverlayDenied = false
+    // 透明度上限：Android 12+ 对普通悬浮窗有 obscuring opacity 限制，超限会导致下层桌面点击被系统丢弃。
     private val main = Handler(Looper.getMainLooper())
     private var webView: WebView? = null
+    /** 对话框文件选择（<input type=file>）的 WebView 回调；由 ChatFilePickActivity 回传结果。 */
+    @Volatile
+    internal var pendingFileChooser: android.webkit.ValueCallback<Array<android.net.Uri>>? = null
+    private val speechReqSeq = AtomicLong(0)
+    private val shotReqSeq = AtomicLong(0)
+    @Volatile private var speechRecognizer: android.speech.SpeechRecognizer? = null
+    @Volatile private var activeSpeechReqId: String? = null
+    @Volatile private var projectionManager: android.media.projection.MediaProjectionManager? = null
     /**
      * 触摸层窗口池：**每个命中元素一个窗口**（见 applyTouchLayerRects 注释）。
      *
@@ -253,6 +248,7 @@ class PetService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        PetServiceRef.instance = this
         // wm 改成按需取（见 windowHost）：完全体模式下要用无障碍服务的 Context
         // 屏幕开关广播：注册后收灭屏/亮屏/解锁事件，重挂保活闹钟（见 screenKeepAliveReceiver）
         try {
@@ -315,6 +311,10 @@ class PetService : Service() {
                 val ids = intent?.getStringArrayExtra(EXTRA_REMINDER_IDS)?.toList() ?: emptyList()
                 fireReminders(ids)
             }
+            ACTION_TODO_FIRE -> {
+                val ids = intent?.getStringArrayExtra(EXTRA_TODO_IDS)?.toList() ?: emptyList()
+                fireTodos(ids)
+            }
         }
         // 走到这里说明本次启动是「用户希望桌宠运行」的（启动按钮 / 通知栏动作 / 保活拉起）：
         // 落盘意图（进程被 ROM 杀掉后靠它决定该不该复活），并挂上 15 分钟看门狗。
@@ -352,7 +352,7 @@ class PetService : Service() {
     // ---------------------------------------------------------------- 窗口
 
     private fun createRenderWindow() {
-        val wv = WebView(windowHost())
+        val wv = WebView(this)
         // 透明背景：WebView 里只有宠物与气泡，其余透出桌面
         wv.setBackgroundColor(0x00000000)
         wv.settings.apply {
@@ -390,6 +390,65 @@ class PetService : Service() {
                 Log.i("dsh-pet", m.message() + " @" + m.lineNumber())
                 return true
             }
+
+            // 对话框“按住说话”会走 getUserMedia。WebView 需要网页权限回调；同时检查系统录音权限。
+            // 说明：即使放行，当前 Android 宿主也未接入 /voice/hear 识别链路，前端会给出明确提示。
+            override fun onPermissionRequest(request: android.webkit.PermissionRequest?) {
+                val req = request ?: return
+                val wantsAudio = req.resources.any { it == android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE }
+                if (!wantsAudio) {
+                    req.deny()
+                    return
+                }
+                val granted = androidx.core.content.ContextCompat.checkSelfPermission(
+                    this@PetService,
+                    android.Manifest.permission.RECORD_AUDIO,
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                if (granted) {
+                    try {
+                        req.grant(arrayOf(android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                    } catch (e: Exception) {
+                        Log.w("dsh-pet", "麦克风网页权限放行失败: ${e.message}")
+                        req.deny()
+                    }
+                } else {
+                    Log.i("dsh-pet", "麦克风网页权限被拒绝：系统录音权限未授予")
+                    req.deny()
+                }
+            }
+
+            // 对话框里的 <input type=file>（附图）在 Service 承载的 WebView 里没有默认文件选择器。
+            // 通过透明中转 Activity 拉起系统文档选择器，再把结果回传给 WebView。
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: android.webkit.ValueCallback<Array<android.net.Uri>>?,
+                fileChooserParams: FileChooserParams?,
+            ): Boolean {
+                val cb = filePathCallback ?: return false
+                // 上一次未完成的选择先取消，避免 WebView 回调悬挂。
+                pendingFileChooser?.onReceiveValue(null)
+                pendingFileChooser = cb
+                return try {
+                    val i = Intent(this@PetService, ChatFilePickActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    val types = fileChooserParams?.acceptTypes
+                        ?.filter { !it.isNullOrBlank() && it != "*/*" }
+                        ?.toTypedArray() ?: emptyArray()
+                    i.putExtra(ChatFilePickActivity.EXTRA_ACCEPT_TYPES, types)
+                    i.putExtra(
+                        ChatFilePickActivity.EXTRA_ALLOW_MULTIPLE,
+                        fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE,
+                    )
+                    startActivity(i)
+                    Log.i("dsh-pet", "已拉起文件选择器 accept=${types.joinToString(",")}")
+                    true
+                } catch (e: Exception) {
+                    Log.w("dsh-pet", "拉起文件选择器失败: ${e.message}")
+                    pendingFileChooser = null
+                    cb.onReceiveValue(null)
+                    false
+                }
+            }
         }
         wv.addJavascriptInterface(NativeBridge(this), "DshNative")
 
@@ -417,7 +476,6 @@ class PetService : Service() {
             // 机型 / ROM 不允许无障碍覆盖层（个别 ROM 校验更严）：退回普通悬浮窗，
             // 透明度自动回到系统上限，其余功能不受影响。
             Log.w("dsh-pet", "无障碍覆盖层添加失败，回退普通悬浮窗: ${e.message}")
-            trustedOverlayDenied = true
             renderParams.type = legacyOverlayType()
             renderParams.alpha = obscuringAlphaLimit()
             wm.addView(wv, renderParams)
@@ -707,13 +765,20 @@ class PetService : Service() {
     }
 
     /**
-     * 长按菜单「查询天气」入口（NativeBridge.weatherQuery 调用）：
-     * 异步取数，成功就在宠物旁弹天气气泡，失败 Toast 提示原因。
+     * 长按菜单「查询天气」入口：取数后交给 JS 的 env 气泡；失败只 Toast 原因。
+     * 开关关闭时 WeatherClient 直接回「天气未开启」，不联网。
      */
-    fun queryWeather() {
+    fun queryWeatherForBubble() {
+        val petId = "main"
         WeatherClient.query(this) { r ->
-            if (r.ok) {
-                showWeatherBubble(r.line(), r.icon)
+            if (r.ok && r.weather != null) {
+                val payload = JSONObject()
+                    .put("city", r.city)
+                    .put("weather", r.weather)
+                    .put("petId", petId)
+                    .put("ts", System.currentTimeMillis())
+                if (r.region.isNotEmpty()) payload.put("region", r.region)
+                showEnvBubble(payload)
             } else {
                 android.widget.Toast.makeText(this, r.reason, android.widget.Toast.LENGTH_SHORT).show()
             }
@@ -721,58 +786,40 @@ class PetService : Service() {
     }
 
     /**
-     * 天气气泡：复用提醒气泡窗口画一张天气小卡（图标 + 「城市 · 温度 描述」）。
-     * 由设置页「立即查询」调用；服务未运行则直接忽略（不自动拉起服务）。
+     * 同步取天气事实（JS 侧 /environment 调，必须在后台线程）：返回 JSON 字符串。
+     * `{ok:false, reason}` 表示未开启/查询失败；`{ok:true, city?, region?, weather?}` 与 JS 侧同形。
      */
-    fun showWeatherBubble(line: String, icon: String) {
-        val v = reminderView ?: return
-        val p = reminderParams ?: return
-        try {
-            val (sw, sh) = screenSize()
-            val d = resources.displayMetrics.density
-            val winW = (200 * d).toInt().coerceAtMost(sw)
-            p.width = winW
-            p.height = WindowManager.LayoutParams.WRAP_CONTENT
-            p.gravity = Gravity.TOP or Gravity.START
-            p.x = (sw - winW).coerceAtLeast(0)
-            p.y = 0
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = GradientDrawable().apply {
-                    setColor(ContextCompat.getColor(this@PetService, R.color.dsh_bg_card))
-                    cornerRadius = 16f * d
-                    setStroke((1 * d).toInt(),
-                        ContextCompat.getColor(this@PetService, R.color.dsh_accent_stroke))
-                }
-                elevation = 10f * d
-                setPadding((14 * d).toInt(), (10 * d).toInt(), (14 * d).toInt(), (10 * d).toInt())
-            }
-            card.addView(TextView(this).apply {
-                text = icon
-                textSize = 15f
-                setPadding(0, 0, (8 * d).toInt(), 0)
-            })
-            card.addView(TextView(this).apply {
-                text = line
-                textSize = 13.5f
-                setTextColor(ContextCompat.getColor(this@PetService, R.color.dsh_text_primary))
-                maxLines = 2
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            })
-            card.setOnClickListener { hideReminderBubble() }
-            reminderCard = card
-            activeReminderId = null   // 天气气泡不绑提醒 id
-            bubbleVisible = true
-            v.removeAllViews()
-            v.addView(card, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
-            try { wm.updateViewLayout(v, p) } catch (_: Exception) { }
-            updateReminderBubblePosition()
-            Log.i("dsh-pet", "天气气泡已显示: " + line)
-        } catch (e: Exception) {
-            Log.w("dsh-pet", "天气气泡显示失败: " + e.message)
+    fun weatherFactsJson(city: String, fresh: Boolean): String {
+        val out = JSONObject()
+        // 阻塞取数：调用方（JS /environment 的 async 处理）已经在后台线程上
+        val r = WeatherClient.fetchFacts(this, city, fresh)
+        if (!r.ok) {
+            out.put("ok", false).put("reason", r.reason)
+            return out.toString()
         }
+        out.put("ok", true)
+        if (r.region.isNotEmpty()) out.put("region", r.region)
+        out.put("city", r.city)
+        if (r.weather != null) out.put("weather", r.weather)
+        return out.toString()
+    }
+
+    /**
+     * 天气结果 → 桌宠气泡（唯一天气气泡，WebView 的 env 气泡）。
+     *
+     * 此前还有一份原生气泡（showWeatherBubble），两套渲染同一件事，且数据源/开关各走一边，
+     * 同一城市两处数值对不上。现在只保留这一个气泡：原生只负责取数，展示一律交给 JS。
+     *
+     * @param payload 与 JS 侧 EnvState 同形：{region?, city?, weather?, petId}
+     */
+    fun showEnvBubble(payload: JSONObject) {
+        val wv = webView
+        if (wv == null) {
+            Log.w("dsh-pet", "showEnvBubble: WebView 未就绪，天气气泡丢弃")
+            return
+        }
+        val script = "window.__dshPetEnv && window.__dshPetEnv(" + jsonQuote(payload.toString()) + ");"
+        main.post { evalJs(script) }
     }
 
     /** 关闭原生气泡：收回 1×1、清卡。 */
@@ -881,10 +928,8 @@ class PetService : Service() {
      * 它们要么是小窗口，要么是可信覆盖层。
      */
     private fun overlayType(): Int =
-        if (trustedOverlayWanted() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1)
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-        else
-            legacyOverlayType()
+        if (trustedOverlayActive()) WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        else legacyOverlayType()
 
     /** 普通悬浮窗类型（拿不到无障碍时的唯一选择） */
     private fun legacyOverlayType(): Int =
@@ -922,6 +967,7 @@ class PetService : Service() {
             "html" to "text/html", "js" to "text/javascript", "jsonc" to "text/plain",
             "json" to "application/json", "png" to "image/png", "ttf" to "font/ttf",
             "webm" to "video/webm", "gif" to "image/gif", "css" to "text/css",
+            "wav" to "audio/wav",
         )
         fun handler(root: String) = WebViewAssetLoader.PathHandler { path ->
             val rel = path.trimStart('/')
@@ -944,6 +990,7 @@ class PetService : Service() {
             .addPathHandler("/dsh-pet-7340/font/", handler("fonts"))
             .addPathHandler("/dsh-pet-7340/pic/memes/", handler("memes"))
             .addPathHandler("/dsh-pet-7340/pic/", handler("pic"))
+            .addPathHandler("/dsh-pet-7340/sound/", handler("sound"))
             .addPathHandler("/dsh-pet-7340/thumb/", handler("webm"))
             .build()
     }
@@ -1134,31 +1181,44 @@ class PetService : Service() {
     /** 待补发的提醒气泡（页面就绪后 flush）。每条 = (id, title, text, isPlan)。 */
     private val pendingReminderBubbles = ArrayList<Array<String>>()
 
-    /** 捕获层触摸分发：菜单外 DOWN → 注入合成 mousedown 让 JS 收起；菜单内 → 正常转发 */
+    @Volatile private var captureForwardingAfterMenuClose = false
+
+    /** 捕获层触摸分发：菜单外 DOWN → 关闭菜单并把本次手势转发给 WebView（避免二次拖动）；菜单内 → 正常转发 */
     private fun onCaptureTouch(view: View, ev: MotionEvent): Boolean {
-        if (!menuOpen) return false
+        if (!menuOpen && !captureForwardingAfterMenuClose) return false
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val sx = ev.rawX
                 val sy = ev.rawY
-                // menuRect 未就绪（evaluateJavascript 异步回调还没回来）时，
-                // 一律按「菜单内」转发，避免把菜单内点击误判成外点触发逐级收起
-                val inside = !menuRectReady ||
+                val inside = menuOpen && (!menuRectReady ||
                     (sx >= menuRect[0] && sx <= menuRect[0] + menuRect[2] &&
-                        sy >= menuRect[1] && sy <= menuRect[1] + menuRect[3])
-                if (!inside) {
-                    captureConsume = true
+                        sy >= menuRect[1] && sy <= menuRect[1] + menuRect[3]))
+                if (!inside && menuOpen) {
+                    // 先关闭菜单（JS+原生），但本次手势继续转发给 WebView，并保持捕获层到 UP。
+                    // 否则捕获层立刻收成 1x1 后 MOVE/UP 丢失，表现为“取消菜单后要二次拖动”。
                     injectMenuOutsideClick(sx, sy)
+                    menuOpen = false
+                    menuRectReady = false
+                    captureConsume = false
+                    captureForwardingAfterMenuClose = true
+                    forwardTouch(view, ev)
                 } else {
                     captureConsume = false
+                    captureForwardingAfterMenuClose = false
                     forwardTouch(view, ev)
                 }
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val consume = captureConsume
+                val forwarding = captureForwardingAfterMenuClose
                 captureConsume = false
+                captureForwardingAfterMenuClose = false
                 if (!consume) forwardTouch(view, ev)
+                if (forwarding) {
+                    // 手势结束后再收回捕获层
+                    main.post { updateCaptureLayer(false) }
+                }
                 return true
             }
             else -> {
@@ -1425,6 +1485,43 @@ class PetService : Service() {
         main.postDelayed({ ReminderScheduler.armAll(this) }, 500L)
     }
 
+    /**
+     * 气泡待办（/todos 同源）到点触发：弹原生气泡 + 系统通知，写 lastRemindedAt 防重复。
+     * 已完成的待办不弹。
+     */
+    fun fireTodos(ids: List<String>) {
+        if (ids.isEmpty()) return
+        main.post {
+            try { webView?.resumeTimers() } catch (_: Exception) {}
+            try { webView?.onResume() } catch (_: Exception) {}
+        }
+        val now = System.currentTimeMillis()
+        val set = ids.toSet()
+        val list = ReminderScheduler.loadTodos(this)
+        val fired = ArrayList<JSONObject>()
+        for (t in list) {
+            val id = t.optString("id", "")
+            if (id !in set) continue
+            if (t.optBoolean("done", false)) continue
+            val dueAt = t.optLong("dueAt", 0L)
+            if (dueAt <= 0L || dueAt > now) continue
+            val last = t.optLong("lastRemindedAt", 0L)
+            if (last >= dueAt) continue
+            t.put("lastRemindedAt", now)
+            fired.add(t)
+        }
+        if (fired.isEmpty()) return
+        ReminderScheduler.saveTodos(this, list)
+        Log.i("dsh-pet", "待办到点 fire: 请求 ${ids.size} 条，实际触发 ${fired.size} 条")
+        for (t in fired) {
+            val title = t.optString("text", "").ifBlank { "待办" }
+            val text = "待办到点：$title"
+            main.post { showReminderBubble("todo:" + t.optString("id", ""), title, text, false) }
+            showReminderNotification("todo:" + t.optString("id", ""), title, text)
+        }
+        main.postDelayed({ ReminderScheduler.armAll(this) }, 500L)
+    }
+
     /** 弹一条常驻提醒气泡（原生独立窗口，不依赖 WebView 的 alpha/触摸/定时器）。
      *  到点常在锁屏/灭屏时触发，WebView 可能被 pauseTimers 冻结、alpha 被压在阈值下，
      *  DOM 气泡画了也看不见——改用原生小浮窗常驻，直到用户点「×」或点卡跳列表才关闭。 */
@@ -1542,7 +1639,9 @@ class PetService : Service() {
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(FOREGROUND_ID, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                val type = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                    if (Build.VERSION.SDK_INT >= 34) android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0
+                startForeground(FOREGROUND_ID, n, type)
             } else {
                 startForeground(FOREGROUND_ID, n)
             }
@@ -1580,6 +1679,311 @@ class PetService : Service() {
      * 所以这里必须给一个能把它叫回来的按钮，否则用户只能去设置页停服务再开。
      * 通知正文带当前 versionName，覆盖安装后用于一眼确认是不是新代码进程在发通知。
      */
+
+    // --------------------------------------------------------- 对话：原生语音/截图
+
+    private fun evalJs(js: String) {
+        main.post {
+            try { webView?.evaluateJavascript(js, null) } catch (e: Exception) {
+                Log.w("dsh-pet", "evaluateJavascript 失败: ${e.message}")
+            }
+        }
+    }
+
+    private fun jsonQuote(s: String): String = JSONObject.quote(s)
+
+    fun startSpeechInputAsync(): String {
+        val id = "speech-" + speechReqSeq.incrementAndGet()
+        main.post {
+            val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                try {
+                    val i = Intent(this, MicPermissionActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        .putExtra(MicPermissionActivity.EXTRA_REQ_ID, id)
+                    startActivity(i)
+                } catch (e: Exception) {
+                    deliverSpeechResult(id, false, "", "permission", "无法申请麦克风权限：${e.message}")
+                }
+                return@post
+            }
+            startSpeechRecognizer(id)
+        }
+        return JSONObject().put("ok", true).put("id", id).toString()
+    }
+
+    internal fun deliverSpeechPermissionDenied(reqId: String) {
+        deliverSpeechResult(reqId, false, "", "permission", "未授予麦克风权限")
+    }
+
+    internal fun startSpeechRecognizer(reqId: String) {
+        main.post {
+            try {
+                // 部分 ROM 返回值不准；先尝试启动，失败再报错。
+                val available = android.speech.SpeechRecognizer.isRecognitionAvailable(this)
+                Log.i("dsh-pet", "SpeechRecognizer available=$available")
+                if (!available) {
+                    // 不直接拦死：有些机型会误报 false
+                    Log.w("dsh-pet", "SpeechRecognizer 报不可用，仍尝试启动")
+                }
+                stopSpeechInputInternal(false)
+                val sr = android.speech.SpeechRecognizer.createSpeechRecognizer(this)
+                speechRecognizer = sr
+                activeSpeechReqId = reqId
+                val done = booleanArrayOf(false)
+                sr.setRecognitionListener(object : android.speech.RecognitionListener {
+                    override fun onReadyForSpeech(params: android.os.Bundle?) {}
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() {}
+                    override fun onError(error: Int) {
+                        if (done[0]) return
+                        done[0] = true
+                        val msg = when (error) {
+                            android.speech.SpeechRecognizer.ERROR_NO_MATCH -> "没听清，请再说一次"
+                            android.speech.SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "没有听到声音"
+                            android.speech.SpeechRecognizer.ERROR_AUDIO -> "录音出错"
+                            android.speech.SpeechRecognizer.ERROR_NETWORK,
+                            android.speech.SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "网络错误（语音识别可能需要网络）"
+                            android.speech.SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "缺少麦克风权限"
+                            android.speech.SpeechRecognizer.ERROR_CLIENT -> "语音识别已取消"
+                            else -> "语音识别失败（$error）"
+                        }
+                        val reason = if (error == android.speech.SpeechRecognizer.ERROR_CLIENT) "cancelled" else "error"
+                        cleanupSpeech(reqId)
+                        deliverSpeechResult(reqId, false, "", reason, msg)
+                    }
+                    override fun onResults(results: android.os.Bundle?) {
+                        if (done[0]) return
+                        done[0] = true
+                        val list = results?.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)
+                        val text = list?.firstOrNull()?.trim().orEmpty()
+                        cleanupSpeech(reqId)
+                        if (text.isNotEmpty()) {
+                            deliverSpeechResult(reqId, true, text, "", "")
+                        } else {
+                            deliverSpeechResult(reqId, false, "", "empty", "没听清，请再说一次")
+                        }
+                    }
+                    override fun onPartialResults(partialResults: android.os.Bundle?) {}
+                    override fun onEvent(eventType: Int, params: android.os.Bundle?) {}
+                })
+                val intent = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(android.speech.RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                    putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
+                    putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "zh-CN")
+                    putExtra(android.speech.RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
+                    putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT, "请说话…")
+                }
+                sr.startListening(intent)
+                Log.i("dsh-pet", "开始语音识别 req=$reqId")
+            } catch (e: Exception) {
+                cleanupSpeech(reqId)
+                deliverSpeechResult(reqId, false, "", "error", "无法启动语音识别：${e.message}")
+            }
+        }
+    }
+
+    private fun cleanupSpeech(reqId: String) {
+        if (activeSpeechReqId == reqId) activeSpeechReqId = null
+        try { speechRecognizer?.setRecognitionListener(null) } catch (_: Exception) {}
+        try { speechRecognizer?.cancel() } catch (_: Exception) {}
+        try { speechRecognizer?.destroy() } catch (_: Exception) {}
+        speechRecognizer = null
+    }
+
+    fun stopSpeechInput() {
+        main.post { stopSpeechInputInternal(true) }
+    }
+
+    private fun stopSpeechInputInternal(cancelResult: Boolean) {
+        val req = activeSpeechReqId
+        try { speechRecognizer?.stopListening() } catch (_: Exception) {}
+        try { speechRecognizer?.cancel() } catch (_: Exception) {}
+        try { speechRecognizer?.destroy() } catch (_: Exception) {}
+        speechRecognizer = null
+        activeSpeechReqId = null
+        if (cancelResult && req != null) {
+            deliverSpeechResult(req, false, "", "cancelled", "已取消")
+        }
+    }
+
+    private fun deliverSpeechResult(reqId: String, ok: Boolean, text: String, reason: String, message: String) {
+        val obj = JSONObject()
+            .put("ok", ok)
+            .put("text", text)
+            .put("reason", reason)
+            .put("message", message)
+        val js = "window.__dshSpeechResult && window.__dshSpeechResult(${jsonQuote(reqId)}, ${jsonQuote(obj.toString())});"
+        evalJs(js)
+    }
+
+    fun captureScreenshotAsync(): String {
+        val id = "shot-" + shotReqSeq.incrementAndGet()
+        val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? android.media.projection.MediaProjectionManager
+        if (mgr == null) {
+            return JSONObject().put("ok", false).put("id", id).put("reason", "unsupported").put("message", "系统不支持截屏").toString()
+        }
+        projectionManager = mgr
+        return try {
+            val i = Intent(this, ScreenCaptureActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(ScreenCaptureActivity.EXTRA_REQ_ID, id)
+            startActivity(i)
+            JSONObject().put("ok", true).put("id", id).toString()
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("id", id).put("reason", "error").put("message", "无法启动截屏：${e.message}").toString()
+        }
+    }
+
+    internal fun handleScreenCaptureResult(reqId: String, resultCode: Int, data: Intent?) {
+        val mgr = projectionManager
+        if (resultCode != android.app.Activity.RESULT_OK || data == null || mgr == null) {
+            deliverScreenshotResult(reqId, false, null, "cancelled", "已取消截屏")
+            return
+        }
+        main.post {
+            var projection: android.media.projection.MediaProjection? = null
+            var vDisplay: android.hardware.display.VirtualDisplay? = null
+            var reader: android.media.ImageReader? = null
+            var delivered = false
+            fun finishOnce(ok: Boolean, dataUrl: String?, reason: String, message: String) {
+                if (delivered) return
+                delivered = true
+                try { vDisplay?.release() } catch (_: Exception) {}
+                try { reader?.close() } catch (_: Exception) {}
+                try { projection?.stop() } catch (_: Exception) {}
+                deliverScreenshotResult(reqId, ok, dataUrl, reason, message)
+            }
+            try {
+                projection = mgr.getMediaProjection(resultCode, data.clone() as Intent)
+                // Android 14+ 需要先注册 callback 才能 createVirtualDisplay
+                projection.registerCallback(object : android.media.projection.MediaProjection.Callback() {
+                    override fun onStop() {
+                        Log.i("dsh-pet", "MediaProjection stopped")
+                    }
+                }, main)
+
+                val metrics = resources.displayMetrics
+                val width = metrics.widthPixels
+                val height = metrics.heightPixels
+                val density = metrics.densityDpi
+                reader = android.media.ImageReader.newInstance(width, height, android.graphics.PixelFormat.RGBA_8888, 2)
+                vDisplay = projection.createVirtualDisplay(
+                    "dsh-shot",
+                    width, height, density,
+                    android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    reader.surface, null, main
+                )
+
+                // 部分机型首帧不是立刻 ready；授权弹窗刚消失时前几帧可能是黑屏/空帧。
+                // 轮询等待并做轻量黑屏检测，避免“首次截图全黑/一直准备中”。
+                var tries = 0
+                var darkFrames = 0
+                var frames = 0
+                fun isLikelyBlack(bmp: android.graphics.Bitmap): Boolean {
+                    val w = bmp.width
+                    val h = bmp.height
+                    if (w <= 0 || h <= 0) return true
+                    val xs = intArrayOf(w / 6, w / 4, w / 2, (w * 3) / 4, (w * 5) / 6)
+                    val ys = intArrayOf(h / 6, h / 4, h / 2, (h * 3) / 4, (h * 5) / 6)
+                    var bright = 0
+                    var sum = 0L
+                    var total = 0
+                    for (yy in ys) {
+                        for (xx in xs) {
+                            val c = bmp.getPixel(xx.coerceIn(0, w - 1), yy.coerceIn(0, h - 1))
+                            val r = (c shr 16) and 0xff
+                            val g = (c shr 8) and 0xff
+                            val b = c and 0xff
+                            val a = (c ushr 24) and 0xff
+                            // 全透明黑（alpha=0）也是无效帧：MediaProjection 首帧常见。
+                            if (a < 8) continue
+                            val lum = (r * 30 + g * 59 + b * 11) / 100
+                            sum += lum.toLong()
+                            if (lum > 18) bright++
+                            total++
+                        }
+                    }
+                    val avg = if (total == 0) 0L else sum / total
+                    // 全黑/近黑（常见于首次授权后）判为无效帧；亮屏但很暗的正常画面通常平均亮度更高
+                    return bright < 3 || avg < 10
+                }
+                fun tryGrab() {
+                    if (delivered) return
+                    try {
+                        val image = reader?.acquireLatestImage()
+                        if (image == null) {
+                            tries++
+                            if (tries >= 60) {
+                                finishOnce(false, null, "timeout", "截屏超时：没有拿到画面（请重试）")
+                            } else {
+                                main.postDelayed({ tryGrab() }, 150)
+                            }
+                            return
+                        }
+                        val planes = image.planes
+                        val buffer = planes[0].buffer
+                        val pixelStride = planes[0].pixelStride
+                        val rowStride = planes[0].rowStride
+                        val rowPadding = rowStride - pixelStride * width
+                        val bitmap = android.graphics.Bitmap.createBitmap(
+                            width + rowPadding / pixelStride, height, android.graphics.Bitmap.Config.ARGB_8888
+                        )
+                        bitmap.copyPixelsFromBuffer(buffer)
+                        image.close()
+                        val cropped = android.graphics.Bitmap.createBitmap(bitmap, 0, 0, width, height)
+                        if (cropped != bitmap) bitmap.recycle()
+                        frames++
+                        // 首帧往往是黑的：至少拿到 3 帧并且不是黑帧才算数。
+                        if ((isLikelyBlack(cropped) || frames < 3) && darkFrames < 25 && tries < 60) {
+                            darkFrames++
+                            tries++
+                            cropped.recycle()
+                            // 首次授权后画面可能仍是弹窗残影/黑帧，稍等再取
+                            main.postDelayed({ tryGrab() }, 200)
+                            return
+                        }
+                        if (isLikelyBlack(cropped)) {
+                            cropped.recycle()
+                            finishOnce(false, null, "black", "截图画面仍是黑屏，请确认已允许录屏/截屏后重试")
+                            return
+                        }
+                        val out = java.io.ByteArrayOutputStream()
+                        cropped.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, out)
+                        val bytes = out.toByteArray()
+                        cropped.recycle()
+                        val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                        val dataUrl = "data:image/jpeg;base64,$b64"
+                        finishOnce(true, dataUrl, "", "")
+                    } catch (e: Exception) {
+                        tries++
+                        if (tries >= 60) {
+                            finishOnce(false, null, "error", "截屏失败：${e.message}")
+                        } else {
+                            main.postDelayed({ tryGrab() }, 150)
+                        }
+                    }
+                }
+                // 给系统时间完成授权弹窗收起和首帧渲染（首次授权后更慢；首次授权尤其容易先给黑帧）
+                main.postDelayed({ tryGrab() }, 1800)
+            } catch (e: Exception) {
+                try { vDisplay?.release() } catch (_: Exception) {}
+                try { reader?.close() } catch (_: Exception) {}
+                try { projection?.stop() } catch (_: Exception) {}
+                deliverScreenshotResult(reqId, false, null, "error", "截屏失败：${e.message}")
+            }
+        }
+    }
+
+    private fun deliverScreenshotResult(reqId: String, ok: Boolean, dataUrl: String?, reason: String, message: String) {
+        val obj = JSONObject().put("ok", ok).put("reason", reason).put("message", message)
+        if (dataUrl != null) obj.put("dataUrl", dataUrl)
+        evalJs("window.__dshScreenshotResult && window.__dshScreenshotResult(${jsonQuote(reqId)}, ${jsonQuote(obj.toString())});")
+    }
     private fun buildForegroundNotification(): Notification {
         val settingsPi = PendingIntent.getActivity(
             this, 0,
@@ -1629,17 +2033,17 @@ class PetService : Service() {
         // 当前真实百分比（如 50%），随 sizeRatio 刷新
         val pct = Math.round(currentSizeRatio() * 100)
         rv.setTextViewText(R.id.nt_size_value, "$pct%")
-        // 纯展示 + 点击热区：进度条显示当前档位，11 个透明热区绑 PendingIntent 设值
+        // 纯展示 + 点击热区：进度条显示当前档位，11 个透明热区绑 PendingIntent 设值（0.40~1.60）
         val ratio = currentSizeRatio()
-        val currentLevel = Math.round(((ratio - 0.40) / 0.05)).toInt().coerceIn(0, 10)
+        val currentLevel = Math.round(((ratio - 0.40) / 0.12)).toInt().coerceIn(0, 10)
         rv.setInt(R.id.nt_seekbar, "setProgress", currentLevel)
-        // 11 个透明热区绑定 PendingIntent：携带该档对应比例（0.40 + i*0.05）
+        // 11 个透明热区绑定 PendingIntent：携带该档对应比例（0.40 + i*0.12）
         val segIds = intArrayOf(
             R.id.nt_seg_1, R.id.nt_seg_2, R.id.nt_seg_3, R.id.nt_seg_4, R.id.nt_seg_5,
             R.id.nt_seg_6, R.id.nt_seg_7, R.id.nt_seg_8, R.id.nt_seg_9, R.id.nt_seg_10, R.id.nt_seg_11,
         )
         for (i in segIds.indices) {
-            val target = 0.40 + i * 0.05
+            val target = 0.40 + i * 0.12
             val pi = PendingIntent.getService(
                 this,
                 100 + i,
@@ -1696,9 +2100,9 @@ class PetService : Service() {
         }
     }
     /** 通知栏进度条：按档位直接设桌宠大小（JS 侧 __dshPetSize 读/夹取/落盘/刷新）。
-     *  与 adjustPetSize 不同：这里传「目标比例」而非增量，夹取区间同为 0.40~0.90。 */
+     *  与 adjustPetSize 不同：这里传「目标比例」而非增量。 */
     private fun setPetSizeRatio(ratio: Double) {
-        val clamped = ratio.coerceIn(0.40, 0.90)
+        val clamped = ratio.coerceIn(0.40, 1.60)
         val script = "window.__dshPetSize && window.__dshPetSize(" + clamped + ")"
         main.post {
             webView?.evaluateJavascript(script) { _ ->
@@ -1729,7 +2133,7 @@ class PetService : Service() {
     /** 读当前 sizeRatio（通知文本显示用；读不到回默认 0.42） */
     private fun currentSizeRatio(): Double {
         return try {
-            JSONObject(Store.readUiSettings(this)).optDouble("sizeRatio", 0.42).coerceIn(0.40, 0.90)
+            JSONObject(Store.readUiSettings(this)).optDouble("sizeRatio", 0.42).coerceIn(0.40, 1.60)
         } catch (e: Exception) {
             0.42
         }
@@ -1784,8 +2188,8 @@ class PetService : Service() {
      * 这是 Android 12+ 对普通应用（拿不到 INTERNAL_SYSTEM_WINDOW / trusted overlay）的硬限制。
      */
     private fun obscuringAlphaLimit(): Float {
-        // 完全体模式：窗口是可信覆盖层，系统根本不看它的 opacity → 不需要压上限，直接 1.0
-        if (trustedOverlayWanted()) return 1.0f
+        // 可信覆盖层不参与遮挡判定，可以到 100%。
+        if (trustedOverlayActive()) return 1.0f
         val fallback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.8f else 1.0f
         val raw = try {
             Settings.Global.getFloat(contentResolver, "maximum_obscuring_opacity_for_touch", fallback)
@@ -1836,19 +2240,14 @@ class PetService : Service() {
      * 桌面只能点宠物」）。这里只要超过 [TOUCH_REPORT_TIMEOUT_MS] 没收到上报（含 JS 侧 2 秒
      * 心跳），就把触摸层收回 1×1：宁可暂时点不到宠物，也不能把桌面锁死。JS 恢复上报后自动回来。
      */
-    /**
-     * 请求重建窗口（主线程）。
-     *
-     * 无障碍「刚开启 / 刚关闭」时窗口类型必须换：addView 之后类型改不了，只能拆了重建。
-     * 重建会重载渲染层，宠物回到默认位置——只在用户手动切模式时发生，可以接受。
-     */
+    /** 保留：某些旧调用点可能触发重建。 */
     fun requestRebuild() {
         main.post { rebuildWindows() }
     }
 
     private fun rebuildWindows() {
         if (webView == null) return
-        Log.i("dsh-pet", "重建窗口，类型 = ${overlayType()}（完全体=${trustedOverlayWanted()}）")
+        Log.i("dsh-pet", "重建窗口，类型 = ${overlayType()}")
         try {
             webView?.let { wm.removeView(it) }
         } catch (e: Exception) {
@@ -1877,7 +2276,7 @@ class PetService : Service() {
         }
         webView = null
         // 换了宿主 Context，上一次的拒绝结论不再适用：允许按新类型重试一次
-        trustedOverlayDenied = false
+
         createRenderWindow()
         createTouchWindow()
         loadRenderer()
@@ -1992,6 +2391,10 @@ class PetService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        // 取消悬挂的文件选择回调，避免 WebView 卡死
+        pendingFileChooser?.onReceiveValue(null)
+        pendingFileChooser = null
+        if (PetServiceRef.instance === this) PetServiceRef.instance = null
         // 注销屏幕保活广播（生命周期与 Service 一致，避免泄漏）
         try {
             unregisterReceiver(screenKeepAliveReceiver)
@@ -2079,6 +2482,9 @@ class PetService : Service() {
         /** 提醒/计划到点：携带 [EXTRA_REMINDER_IDS]，拉起服务后 fire（弹气泡 + 改状态） */
         const val ACTION_REMINDER_FIRE = "com.dsh.pet.action.REMINDER_FIRE"
         const val EXTRA_REMINDER_IDS = "com.dsh.pet.extra.REMINDER_IDS"
+        /** 气泡待办到点：携带 [EXTRA_TODO_IDS] */
+        const val ACTION_TODO_FIRE = "com.dsh.pet.action.TODO_FIRE"
+        const val EXTRA_TODO_IDS = "com.dsh.pet.extra.TODO_IDS"
         const val EXTRA_PET_SIZE_RATIO = "com.dsh.pet.extra.PET_SIZE_RATIO"
 
         /** 运行态单例引用（设置页保存后据此触发 reloadConfig） */

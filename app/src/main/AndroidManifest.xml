@@ -13,6 +13,11 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 对话语音输入：原生 SpeechRecognizer / WebView getUserMedia -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- 对话截图：MediaProjection 截屏（Android 14+ 前台服务类型） -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <!-- 后台保活：请求加入电池优化白名单（否则息屏/划掉后台会被系统清理） -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- 后台保活：开机后按上次的开关状态恢复桌宠 -->
@@ -32,6 +37,47 @@
         android:supportsRtl="true"
         android:usesCleartextTraffic="true"
         android:theme="@style/Theme.DshPet">
+
+        <!-- WebView 文件选择中转（透明，无历史栈） -->
+        <activity
+            android:name=".ChatFilePickActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:finishOnTaskLaunch="true"
+            android:taskAffinity="" />
+
+        <!-- 对话麦克风权限中转 -->
+        <activity
+            android:name=".MicPermissionActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:finishOnTaskLaunch="true"
+            android:taskAffinity="" />
+
+        <!-- 对话截图权限中转（MediaProjection） -->
+        <activity
+            android:name=".ScreenCaptureActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:finishOnTaskLaunch="true"
+            android:taskAffinity="" />
+
+        <!-- 不透明模式（100% 不透明）：空壳无障碍服务，仅用于提供可信覆盖层 Context -->
+        <service
+            android:name=".PetA11yService"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/pet_a11y_config" />
+        </service>
 
         <!-- 设置页（唯一可见 Activity） -->
         <!-- taskAffinity=""：独立任务。配合「从最近任务隐藏」开关（window.setExcludeFromRecents），
@@ -53,7 +99,7 @@
             android:name=".PetService"
             android:exported="false"
             android:stopWithTask="false"
-            android:foregroundServiceType="specialUse">
+            android:foregroundServiceType="specialUse|mediaProjection">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="桌面宠物悬浮窗常驻渲染" />
@@ -92,19 +138,30 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_reminders_info" />
         </receiver>
-        <!-- 完全体模式：无障碍覆盖层窗口（系统 trusted overlay，不受遮挡判定约束） -->
-        <service
-            android:name=".PetA11yService"
-            android:exported="true"
-            android:label="@string/app_name"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+
+        <!-- 桌面小组件：笔记速览（可增删改查，点条目进编辑页） -->
+        <receiver
+            android:name=".NoteWidgetProvider"
+            android:exported="true">
             <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.dsh.pet.action.NOTE_WIDGET_EDIT" />
+                <action android:name="com.dsh.pet.action.NOTE_WIDGET_DELETE" />
+                <action android:name="com.dsh.pet.action.NOTE_WIDGET_NEW" />
             </intent-filter>
             <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/pet_a11y_config" />
-        </service>
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_notes_info" />
+        </receiver>
+
+        <!-- 笔记独立编辑页（从桌面小组件进入） -->
+        <activity
+            android:name=".NoteEditActivity"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:taskAffinity=""
+            android:theme="@style/Theme.DshPet" />
+
         <!-- App 内下载安装：把下载到 filesDir/updates/ 的 APK 暴露给系统安装器 -->
         <provider
             android:name="androidx.core.content.FileProvider"

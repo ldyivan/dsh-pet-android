@@ -23,7 +23,29 @@ type State = {
   pets: Record<string, Record<string, Leaf>>;
 };
 
-const API = '/dsh-pet-7340';
+const ROUTE_SEG = '/dsh-pet-7340';
+
+/**
+ * 从请求路径里提取 API rest（`/state`、`/config` 等）。
+ * 兼容两种形态：
+ *  - 旧/标准：`/dsh-pet-7340/state`
+ *  - 0.4.14 客户端按 document.baseURI 推出的挂载前缀形态：
+ *    baseURI=https://appassets.androidplatform.net/assets/index.html 时
+ *    ROUTE_PATH 会变成 `/assets/index.html/dsh-pet-7340`，请求落在
+ *    `/assets/index.html/dsh-pet-7340/state`。不能靠“页面在 /assets/ 下就把 API 置空”
+ *    来处理——那会把 rest 误判成整个路径，导致全部 404（宠物不显示）。
+ */
+function matchApi(pathname: string): string | null {
+  if (pathname === ROUTE_SEG || pathname.startsWith(ROUTE_SEG + '/')) {
+    const rest = pathname.slice(ROUTE_SEG.length);
+    return rest === '' ? '/' : rest;
+  }
+  const marker = ROUTE_SEG + '/';
+  const i = pathname.indexOf(marker);
+  if (i >= 0) return pathname.slice(i + ROUTE_SEG.length);
+  if (pathname.endsWith(ROUTE_SEG)) return '/';
+  return null;
+}
 
 /* ------------------------------------------------------------------ JSONC */
 
@@ -281,6 +303,867 @@ function waitForChange(since: number, timeoutMs: number): Promise<void> {
   });
 }
 
+/** 梦话指令（与上游 host/whisper.ts 的 SLEEP_TALK_INSTRUCTION 同一句） */
+const SLEEP_TALK_INSTRUCTION =
+  '你正在睡觉，随便嘟囔一句梦话，一句就好，20 字以内；含糊、半梦半醒，不要清醒地回应任何人。';
+
+
+
+/* --------------------------------------------------------- 待办 / 笔记存储 */
+
+/** 待办与笔记存在 WebView 的 localStorage（应用私有目录里，无需原生桥）。 */
+const TODOS_KEY = 'dsh-pet:todos:v1';
+const NOTES_KEY = 'dsh-pet:notes:v1';
+
+interface TodoRecord {
+  id: string;
+  text: string;
+  dueAt: number | null;
+  done: boolean;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+  lastRemindedAt: number | null;
+}
+
+interface NoteRecord {
+  id: string;
+  title: string;
+  body: string;
+  category: string | null;
+  isPinned: boolean;
+  isArchived: boolean;
+  todoId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+let todoSeq = 0;
+let noteSeq = 0;
+const TODO_TEXT_MAX = 200;
+const DEFAULT_NOTE_TITLE = '未命名笔记';
+const NOTE_TITLE_MAX = 100;
+const NOTE_BODY_MAX = 5000;
+const NOTE_CATEGORY_MAX = 32;
+
+function lsGet(key: string): unknown {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw === null ? null : (JSON.parse(raw) as unknown);
+  } catch {
+    return null;
+  }
+}
+
+function lsSet(key: string, value: unknown): boolean {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch {
+    console.warn('[dsh-pet] 本地存储写入失败：' + key);
+    return false;
+  }
+}
+
+function normalizeTodoText(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  if (text === '' || Array.from(text).length > TODO_TEXT_MAX) return null;
+  return text;
+}
+
+function normalizeTodoDueAt(raw: unknown): { ok: true; value: number | null } | { ok: false } {
+  if (raw === null || raw === undefined) return { ok: true, value: null };
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || Math.abs(raw) > 8.64e15) return { ok: false };
+  return { ok: true, value: raw };
+}
+
+function sortTodos(list: TodoRecord[]): TodoRecord[] {
+  return [...list].sort((a, b) => {
+    if (a.done !== b.done) return a.done ? 1 : -1;
+    if (a.done) return (b.completedAt ?? 0) - (a.completedAt ?? 0);
+    const aDue = a.dueAt ?? Number.POSITIVE_INFINITY;
+    const bDue = b.dueAt ?? Number.POSITIVE_INFINITY;
+    if (aDue !== bDue) return aDue - bDue;
+    return a.createdAt - b.createdAt;
+  });
+}
+
+function readTodoRecords(): TodoRecord[] {
+  const raw = lsGet(TODOS_KEY);
+  const list = raw && typeof raw === 'object' && Array.isArray((raw as { todos?: unknown }).todos)
+    ? ((raw as { todos: unknown[] }).todos)
+    : [];
+  const out: TodoRecord[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    if (typeof r.id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(r.id)) continue;
+    const text = typeof r.text === 'string' ? r.text : '';
+    const due = normalizeTodoDueAt(r.dueAt);
+    if (!due.ok) continue;
+    out.push({
+      id: r.id,
+      text,
+      dueAt: due.value,
+      done: r.done === true,
+      createdAt: typeof r.createdAt === 'number' ? r.createdAt : 0,
+      updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : 0,
+      completedAt: typeof r.completedAt === 'number' ? r.completedAt : null,
+      lastRemindedAt: typeof r.lastRemindedAt === 'number' ? r.lastRemindedAt : null,
+    });
+  }
+  return out;
+}
+
+function loadTodosList(): TodoRecord[] {
+  return sortTodos(readTodoRecords());
+}
+
+function saveTodos(list: TodoRecord[]): boolean {
+  return lsSet(TODOS_KEY, { version: 1, todos: list });
+}
+
+function createTodo(text: string, dueAt: number | null): TodoRecord | null {
+  const at = Date.now();
+  const next: TodoRecord = {
+    id: 'todo-' + at.toString(36) + '-' + (++todoSeq).toString(36),
+    text,
+    dueAt,
+    done: false,
+    createdAt: at,
+    updatedAt: at,
+    completedAt: null,
+    lastRemindedAt: null,
+  };
+  const list = readTodoRecords();
+  list.push(next);
+  if (!saveTodos(list)) return null;
+  return { ...next };
+}
+
+function updateTodo(id: string, patch: { text?: string; dueAt?: number | null; done?: boolean }): TodoRecord | null {
+  const list = readTodoRecords();
+  const index = list.findIndex((t) => t.id === id);
+  if (index < 0) return null;
+  const prev = list[index]!;
+  const at = Date.now();
+  const next: TodoRecord = { ...prev, updatedAt: at };
+  if (patch.text !== undefined) next.text = patch.text;
+  if (patch.dueAt !== undefined) {
+    next.dueAt = patch.dueAt;
+    next.lastRemindedAt = null;
+  }
+  if (patch.done !== undefined) {
+    next.done = patch.done;
+    next.completedAt = patch.done ? prev.completedAt ?? at : null;
+    if (!patch.done) next.lastRemindedAt = null;
+  }
+  list[index] = next;
+  if (!saveTodos(list)) return null;
+  return { ...next };
+}
+
+function removeTodo(id: string): number {
+  const list = readTodoRecords();
+  const next = list.filter((t) => t.id !== id);
+  if (next.length === list.length) return 0;
+  saveTodos(next);
+  return 1;
+}
+
+function normalizeNoteTitle(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const title = raw.trim();
+  if (Array.from(title).length > NOTE_TITLE_MAX) return null;
+  return title === '' ? DEFAULT_NOTE_TITLE : title;
+}
+
+function normalizeNoteBody(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  return Array.from(raw).length > NOTE_BODY_MAX ? null : raw;
+}
+
+function normalizeNoteCategory(raw: unknown): { ok: true; value: string | null } | { ok: false } {
+  if (raw === null || raw === undefined) return { ok: true, value: null };
+  if (typeof raw !== 'string') return { ok: false };
+  const value = raw.trim();
+  if (value === '') return { ok: true, value: null };
+  return Array.from(value).length > NOTE_CATEGORY_MAX ? { ok: false } : { ok: true, value };
+}
+
+function normalizeNoteTodoId(raw: unknown): { ok: true; value: string | null } | { ok: false } {
+  if (raw === null || raw === undefined) return { ok: true, value: null };
+  if (typeof raw !== 'string') return { ok: false };
+  const value = raw.trim();
+  return value === '' ? { ok: true, value: null } : { ok: true, value };
+}
+
+function readNoteRecords(): NoteRecord[] {
+  const raw = lsGet(NOTES_KEY);
+  const list = raw && typeof raw === 'object' && Array.isArray((raw as { notes?: unknown }).notes)
+    ? ((raw as { notes: unknown[] }).notes)
+    : [];
+  const out: NoteRecord[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    if (typeof r.id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(r.id)) continue;
+    if (typeof r.title !== 'string' || typeof r.body !== 'string') continue;
+    out.push({
+      id: r.id,
+      title: r.title,
+      body: r.body,
+      category: typeof r.category === 'string' && r.category !== '' ? r.category : null,
+      isPinned: r.isPinned === true,
+      isArchived: r.isArchived === true,
+      todoId: typeof r.todoId === 'string' && r.todoId !== '' ? r.todoId : null,
+      createdAt: typeof r.createdAt === 'number' ? r.createdAt : 0,
+      updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : 0,
+    });
+  }
+  return out;
+}
+
+function loadNotesList(): NoteRecord[] {
+  return readNoteRecords();
+}
+
+function saveNotes(list: NoteRecord[]): boolean {
+  return lsSet(NOTES_KEY, { version: 1, notes: list });
+}
+
+function createNote(input: {
+  title: string;
+  body: string;
+  category: string | null;
+  todoId: string | null;
+  isPinned: boolean;
+}): NoteRecord | null {
+  const at = Date.now();
+  const note: NoteRecord = {
+    id: 'note-' + at.toString(36) + '-' + (++noteSeq).toString(36),
+    title: input.title,
+    body: input.body,
+    category: input.category,
+    isPinned: input.isPinned,
+    isArchived: false,
+    todoId: input.todoId,
+    createdAt: at,
+    updatedAt: at,
+  };
+  const list = readNoteRecords();
+  list.push(note);
+  if (!saveNotes(list)) return null;
+  return { ...note };
+}
+
+function updateNote(
+  id: string,
+  patch: Partial<Pick<NoteRecord, 'title' | 'body' | 'category' | 'isPinned' | 'isArchived' | 'todoId'>>,
+): NoteRecord | null {
+  const list = readNoteRecords();
+  const index = list.findIndex((n) => n.id === id);
+  if (index < 0) return null;
+  const prev = list[index]!;
+  const next: NoteRecord = { ...prev, updatedAt: Date.now() };
+  if (patch.title !== undefined) next.title = patch.title;
+  if (patch.body !== undefined) next.body = patch.body;
+  if (patch.category !== undefined) next.category = patch.category;
+  if (patch.isPinned !== undefined) next.isPinned = patch.isPinned;
+  if (patch.isArchived !== undefined) next.isArchived = patch.isArchived;
+  if (patch.todoId !== undefined) next.todoId = patch.todoId;
+  list[index] = next;
+  if (!saveNotes(list)) return null;
+  return { ...next };
+}
+
+function removeNote(id: string): number {
+  const list = readNoteRecords();
+  const next = list.filter((n) => n.id !== id);
+  if (next.length === list.length) return 0;
+  saveNotes(next);
+  return 1;
+}
+
+/** 待办没了就把它名下的笔记解绑（笔记本身保留）。 */
+function detachNotesFromTodo(todoId: string): void {
+  const list = readNoteRecords();
+  let changed = false;
+  for (const n of list) {
+    if (n.todoId === todoId) {
+      n.todoId = null;
+      changed = true;
+    }
+  }
+  if (changed) saveNotes(list);
+}
+
+
+/* ------------------------------------------------------------ 环境/天气 */
+
+/** 配置里的天气城市：读成品配置 main 的 environmentCity。 */
+function readEnvironmentCity(): string | undefined {
+  const main = mergedConfig().main;
+  const v = main === undefined ? undefined : main.environmentCity;
+  return typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined;
+}
+
+/** 按钮/配置里的天气城市：用户配置 environmentCity 优先。 */
+function environmentCityOf(): string | undefined {
+  const raw = readEnvironmentCity();
+  return raw === undefined || raw.trim() === '' ? undefined : raw.trim();
+}
+
+async function fetchJsonWithTimeout(
+  url: string,
+  opts: { timeoutMs?: number; label: string },
+): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), opts.timeoutMs ?? 8000);
+  try {
+    const res = await realFetch(url, { signal: controller.signal, cache: 'no-store' });
+    if (!res.ok) throw new Error(opts.label + ' HTTP ' + res.status);
+    return (await res.json()) as unknown;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+const WIND_KPH_BY_LEVEL: readonly number[] = [0.5, 3, 8.5, 15.5, 24.5, 34.5, 44.5, 55.5, 68, 81, 94, 108, 118];
+const WIND_LEVEL_BY_NAME: ReadonlyMap<string, number> = new Map([
+  ['无风', 0], ['软风', 1], ['轻风', 2], ['微风', 3], ['和风', 4], ['清风', 5], ['强风', 6],
+  ['疾风', 7], ['大风', 8], ['烈风', 9], ['狂风', 10], ['暴风', 11], ['飓风', 12],
+]);
+const WMO_BY_UAPI_ICON: ReadonlyMap<number, number> = new Map([
+  [100, 0], [150, 0], [101, 1], [102, 1], [103, 2], [104, 3], [300, 80], [301, 81], [302, 95],
+  [303, 95], [304, 96], [305, 61], [309, 61], [306, 63], [314, 63], [307, 65], [308, 65], [310, 65],
+  [311, 65], [312, 65], [315, 65], [316, 65], [317, 65], [318, 65], [399, 61], [313, 66], [400, 71],
+  [408, 71], [499, 71], [404, 71], [405, 71], [406, 71], [401, 73], [409, 73], [402, 75], [403, 75],
+  [410, 75], [407, 85], [500, 45], [501, 45], [509, 45], [514, 45], [515, 45], [502, 45], [511, 45],
+  [512, 45], [513, 45], [503, 45], [504, 45], [507, 45], [508, 45],
+]);
+
+const UAPI_URL = 'https://uapis.cn/api/v1/misc/weather?extended=true';
+const ENV_CACHE_TTL_MS = 10 * 60 * 1000;
+let envCache: { value: EnvironmentFacts; at: number } | null = null;
+let envInFlight: Promise<EnvironmentFacts> | null = null;
+
+interface WeatherSnapshot {
+  city: string;
+  summary: string;
+  temperatureC: number;
+  apparentC: number;
+  humidityPercent: number;
+  windKph: number;
+  code: number;
+  observedAt: string;
+}
+
+interface EnvironmentFacts {
+  region?: string;
+  city?: string;
+  weather?: WeatherSnapshot;
+}
+
+function uapiTextOf(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined;
+}
+function uapiNumOf(value: unknown): number | undefined {
+  if (typeof value !== 'number' && typeof value !== 'string') return undefined;
+  if (typeof value === 'string' && value.trim() === '') return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : undefined;
+}
+function uapiKphOf(text: string | undefined): number {
+  const raw = text?.trim() ?? '';
+  if (raw === '') return 0;
+  const named = WIND_LEVEL_BY_NAME.get(raw);
+  if (named !== undefined) return WIND_KPH_BY_LEVEL[named] ?? 0;
+  const range = /(\d+)\s*[-~～至到]\s*(\d+)/.exec(raw);
+  if (range !== null) {
+    const a = WIND_KPH_BY_LEVEL[Math.min(Math.max(Number(range[1]), 0), 12)] ?? 0;
+    const b = WIND_KPH_BY_LEVEL[Math.min(Math.max(Number(range[2]), 0), 12)] ?? 0;
+    return (a + b) / 2;
+  }
+  const single = /(\d+)/.exec(raw);
+  return single === null ? 0 : WIND_KPH_BY_LEVEL[Math.min(Math.max(Number(single[1]), 0), 12)] ?? 0;
+}
+function pad2(v: number): string {
+  return String(v).padStart(2, '0');
+}
+function observedAtOf(raw: unknown, nowMs: number): string {
+  const text = typeof raw === 'string' ? raw : '';
+  const absolute = /(\d{1,2}):(\d{2})/.exec(text);
+  if (absolute !== null) return pad2(Number(absolute[1])) + ':' + absolute[2];
+  const relative = /(\d+)\s*分钟前/.exec(text);
+  const at = relative === null ? nowMs : nowMs - Number(relative[1]) * 60 * 1000;
+  const d = new Date(at);
+  return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+}
+
+/** UAPI 报文 → 城市与快照；必填缺一个就整份判失败。 */
+function uapiToEnvironment(body: Record<string, unknown>, nowMs: number): { region: string; city: string; weather: WeatherSnapshot } | null {
+  const city = uapiTextOf(body.city);
+  const summary = uapiTextOf(body.weather);
+  const temperatureC = uapiNumOf(body.temperature);
+  const humidityPercent = uapiNumOf(body.humidity);
+  if (city === undefined || summary === undefined || temperatureC === undefined || humidityPercent === undefined) return null;
+  const apparentC = uapiNumOf(body.feels_like) ?? temperatureC;
+  const windKph = uapiKphOf(uapiTextOf(body.wind_power));
+  const code = (() => {
+    const icon = uapiNumOf(body.weather_icon);
+    return icon === undefined ? 3 : (WMO_BY_UAPI_ICON.get(icon) ?? 3);
+  })();
+  return {
+    region: uapiTextOf(body.province) ?? '',
+    city,
+    weather: {
+      city,
+      summary,
+      temperatureC,
+      apparentC,
+      humidityPercent,
+      windKph,
+      code,
+      observedAt: observedAtOf(body.report_time, nowMs),
+    },
+  };
+}
+
+async function fetchUapiEnvironment(city: string): Promise<{ region: string; city: string; weather: WeatherSnapshot } | null> {
+  const url = city === '' ? UAPI_URL : UAPI_URL + '&city=' + encodeURIComponent(city);
+  try {
+    const body = await fetchJsonWithTimeout(url, { label: 'uapis.cn' });
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) return null;
+    return uapiToEnvironment(body as Record<string, unknown>, Date.now());
+  } catch {
+    return null;
+  }
+}
+
+async function locateCityByIp(): Promise<{ region: string; city: string } | null> {
+  try {
+    const ip = await fetchJsonWithTimeout('https://ipwho.is/', { label: 'ipwho.is', timeoutMs: 6000 });
+    if (ip !== null && typeof ip === 'object') {
+      const r = ip as Record<string, unknown>;
+      if (r.success === true && typeof r.city === 'string' && r.city !== '') {
+        return {
+          region: typeof r.region === 'string' ? r.region : '',
+          city: r.city,
+        };
+      }
+    }
+  } catch {
+    /* 走下一个源 */
+  }
+  try {
+    const r = await fetchJsonWithTimeout('https://api.ipapi.is/', { label: 'ipapi.is', timeoutMs: 6000 });
+    if (r !== null && typeof r === 'object') {
+      const loc = (r as Record<string, unknown>).location as Record<string, unknown> | undefined;
+      if (loc && typeof loc.city === 'string' && loc.city !== '') {
+        return { region: '', city: loc.city };
+      }
+    }
+  } catch {
+    /* 忽略 */
+  }
+  return null;
+}
+
+/** Open-Meteo：按城市名取当前温度、湿度、风速与 WMO 码。 */
+async function queryWeatherByCity(city: string): Promise<WeatherSnapshot | null> {
+  let latitude: number | undefined;
+  let longitude: number | undefined;
+  let resolvedCity = city;
+  try {
+    const geo = await fetchJsonWithTimeout(
+      'https://geocoding-api.open-meteo.com/v1/search?count=1&language=zh&format=json&name=' + encodeURIComponent(city),
+      { label: 'geocoding-api.open-meteo.com', timeoutMs: 6000 },
+    );
+    const results = geo !== null && typeof geo === 'object' ? ((geo as Record<string, unknown>).results as unknown[]) : undefined;
+    const first = Array.isArray(results) && results.length > 0 ? (results[0] as Record<string, unknown>) : undefined;
+    if (first !== undefined) {
+      latitude = typeof first.latitude === 'number' ? first.latitude : undefined;
+      longitude = typeof first.longitude === 'number' ? first.longitude : undefined;
+      if (typeof first.name === 'string' && first.name !== '') resolvedCity = first.name;
+    }
+  } catch {
+    /* 忽略，下面按城市 URL 外的直取失败 */
+  }
+  if (latitude === undefined || longitude === undefined) return null;
+  try {
+    const meteo = await fetchJsonWithTimeout(
+      'https://api.open-meteo.com/v1/forecast?latitude=' +
+        latitude +
+        '&longitude=' +
+        longitude +
+        '&current=temperature_2m,relative_humidity_2m,apparent_temperature,wind_speed_10m,weather_code&timezone=auto',
+      { label: 'api.open-meteo.com', timeoutMs: 6000 },
+    );
+    const current = meteo !== null && typeof meteo === 'object' ? (meteo as Record<string, unknown>).current : undefined;
+    if (current === null || typeof current !== 'object') return null;
+    const c = current as Record<string, unknown>;
+    const temperatureC = typeof c.temperature_2m === 'number' ? c.temperature_2m : undefined;
+    if (temperatureC === undefined) return null;
+    const now = Date.now();
+    return {
+      city: resolvedCity,
+      summary: wmoTextOf(typeof c.weather_code === 'number' ? c.weather_code : 0),
+      temperatureC,
+      apparentC: typeof c.apparent_temperature === 'number' ? c.apparent_temperature : temperatureC,
+      humidityPercent: typeof c.relative_humidity_2m === 'number' ? c.relative_humidity_2m : 0,
+      windKph: typeof c.wind_speed_10m === 'number' ? c.wind_speed_10m : 0,
+      code: typeof c.weather_code === 'number' ? c.weather_code : 0,
+      observedAt: pad2(new Date(now).getHours()) + ':' + pad2(new Date(now).getMinutes()),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function wmoTextOf(code: number): string {
+  if (code === 0) return '晴';
+  if (code === 1) return '晴间多云';
+  if (code === 2) return '多云';
+  if (code === 3) return '阴';
+  if (code === 45 || code === 48) return '雾';
+  if (code >= 51 && code <= 57) return '毛毛雨';
+  if (code >= 61 && code <= 67) return '雨';
+  if (code >= 71 && code <= 77) return '雪';
+  if (code >= 80 && code <= 82) return '阵雨';
+  if (code >= 85 && code <= 86) return '阵雪';
+  if (code >= 95 && code <= 99) return '雷雨';
+  return '未知';
+}
+
+/** 查一次此刻的环境；两条链路都失败返回空对象，不抛。 */
+async function computeEnvironment(opts: { fresh?: boolean; city?: string }): Promise<EnvironmentFacts> {
+  const city = (opts.city ?? environmentCityOf() ?? '').trim();
+  try {
+    const uapi = await fetchUapiEnvironment(city);
+    if (uapi !== null) {
+      return {
+        ...(uapi.region === '' ? {} : { region: uapi.region }),
+        city: uapi.city,
+        weather: uapi.weather,
+      };
+    }
+    if (city !== '') {
+      const weather = await queryWeatherByCity(city);
+      return weather === null ? { city } : { city: weather.city, weather };
+    }
+    const located = await locateCityByIp();
+    if (located === null) return {};
+    const weather = await queryWeatherByCity(located.city);
+    return {
+      ...(located.region === '' ? {} : { region: located.region }),
+      city: located.city,
+      ...(weather === null ? {} : { weather }),
+    };
+  } catch {
+    return {};
+  }
+}
+
+async function currentEnvironment(opts: { fresh?: boolean; city?: string } = {}): Promise<EnvironmentFacts> {
+  const fresh = opts.fresh === true;
+  if (!fresh && envCache !== null && Date.now() - envCache.at < ENV_CACHE_TTL_MS) return envCache.value;
+  if (envInFlight !== null) return envInFlight;
+  const pending = computeEnvironment(opts)
+    .then((value) => {
+      if (value.city !== undefined) envCache = { value, at: Date.now() };
+      return value;
+    })
+    .finally(() => {
+      envInFlight = null;
+    });
+  envInFlight = pending;
+  return pending;
+}
+
+/* ------------------------------------------------------------- 播放回执表 */
+
+/** 渲染端允许上报的状态（accepted 是宿主受理态，渲染端不许写）。 */
+const REPORTABLE_STATUSES = ['playing', 'ended', 'failed', 'cancelled'] as const;
+type ReportableStatus = (typeof REPORTABLE_STATUSES)[number];
+type PlaybackStatus = 'accepted' | ReportableStatus;
+/** 终态记录保留时长（ms）。 */
+const PLAYBACK_KEEP_MS = 60 * 1000;
+/** `?timeout=` 上限（ms）。 */
+const MAX_PLAYBACK_WAIT_MS = 10 * 1000;
+
+/** 一次点播的记录（`GET /playback/<id>` 的响应体即它的浅拷贝 + `matched`）。 */
+interface PlaybackRecord {
+  playbackId: string;
+  petId: string;
+  name: string;
+  status: PlaybackStatus;
+  createdAt: number;
+  updatedAt: number;
+  endedAt?: number;
+  reason?: string;
+}
+
+interface PlaybackWaiter {
+  wait: Set<string>;
+  onWake: (record: PlaybackRecord, matched: boolean) => void;
+  record: PlaybackRecord;
+  timer: number | undefined;
+}
+
+const playbackRecords = new Map<string, PlaybackRecord>();
+const playbackWaiters = new Map<string, Set<PlaybackWaiter>>();
+/** 每只宠物当前未终态的那一场；新点播受理时把上一场标成 cancelled/superseded。 */
+const playbackActiveByPet = new Map<string, string>();
+let playbackSeq = 0;
+
+const isTerminalPlayback = (s: string): boolean =>
+  s === 'ended' || s === 'failed' || s === 'cancelled';
+const isPlaybackStatus = (s: string): boolean =>
+  s === 'accepted' || (REPORTABLE_STATUSES as readonly string[]).includes(s);
+const isReportablePlayback = (s: string): boolean =>
+  (REPORTABLE_STATUSES as readonly string[]).includes(s);
+
+/** 清理过期终态记录（惰性调用）；清理前先叫醒还在等它的人，不留下永远等不到的悬挂等待者。 */
+function sweepPlayback(nowMs: number = Date.now()): void {
+  for (const [playbackId, record] of playbackRecords) {
+    if (!isTerminalPlayback(record.status)) continue;
+    if (nowMs - record.updatedAt < PLAYBACK_KEEP_MS) continue;
+    const set = playbackWaiters.get(playbackId);
+    if (set) {
+      for (const waiter of [...set]) {
+        dropPlaybackWaiter(playbackId, waiter);
+        waiter.onWake(waiter.record, false);
+      }
+    }
+    playbackRecords.delete(playbackId);
+  }
+}
+
+/** 受理一次点播：建 accepted 记录，并把该宠物上一场非终态记录标成 cancelled/superseded。 */
+function createPlayback(petId: string, name: string): PlaybackRecord {
+  sweepPlayback();
+  const prev = playbackActiveByPet.get(petId);
+  if (prev !== undefined) finishPlayback(prev, 'cancelled', 'superseded');
+  const now = Date.now();
+  const record: PlaybackRecord = {
+    playbackId: 'pb-' + now.toString(36) + '-' + (++playbackSeq).toString(36),
+    petId,
+    name,
+    status: 'accepted',
+    createdAt: now,
+    updatedAt: now,
+  };
+  playbackRecords.set(record.playbackId, record);
+  playbackActiveByPet.set(petId, record.playbackId);
+  return record;
+}
+
+/** 落到一个终态：唯一的状态写入点，等待者唤醒也只在这里发生。 */
+function finishPlayback(playbackId: string, status: PlaybackStatus, reason?: string): void {
+  const record = playbackRecords.get(playbackId);
+  if (!record) return;
+  record.status = status;
+  record.updatedAt = Date.now();
+  if (status === 'ended') record.endedAt = record.updatedAt;
+  if (reason !== undefined) record.reason = reason;
+  if (playbackActiveByPet.get(record.petId) === playbackId) playbackActiveByPet.delete(record.petId);
+  const set = playbackWaiters.get(playbackId);
+  if (!set) return;
+  for (const waiter of [...set]) {
+    if (!waiter.wait.has(status)) continue; // 没在等这个状态：继续挂着
+    dropPlaybackWaiter(playbackId, waiter);
+    waiter.onWake(waiter.record, true);
+  }
+}
+
+/** 渲染端上报一次状态；终态不可再变，同状态重复上报按幂等处理。 */
+function reportPlayback(playbackId: string, status: unknown, reason?: unknown): 'ok' | 'ignored' | 'unknown' | 'invalid' {
+  sweepPlayback();
+  const record = playbackRecords.get(playbackId);
+  if (!record) return 'unknown';
+  const next = typeof status === 'string' ? status : '';
+  if (!isReportablePlayback(next)) return 'invalid';
+  if (isTerminalPlayback(record.status) || record.status === next) return 'ignored';
+  const why = typeof reason === 'string' && reason !== '' ? reason : undefined;
+  finishPlayback(playbackId, next as PlaybackStatus, why);
+  return 'ok';
+}
+
+/** 摘掉一个等待者（清定时器 + 从集合移除 + 空集合回收）。 */
+function dropPlaybackWaiter(playbackId: string, waiter: PlaybackWaiter): void {
+  if (waiter.timer !== undefined) {
+    clearTimeout(waiter.timer);
+    waiter.timer = undefined;
+  }
+  const set = playbackWaiters.get(playbackId);
+  if (!set) return;
+  set.delete(waiter);
+  if (set.size === 0) playbackWaiters.delete(playbackId);
+}
+
+/** 挂起一个等待者；返回取消函数，编号不存在时返回 undefined。 */
+function waitPlaybackRecord(
+  playbackId: string,
+  wait: readonly string[],
+  timeoutMs: number,
+  onWake: (record: PlaybackRecord, matched: boolean) => void,
+): (() => void) | undefined {
+  sweepPlayback();
+  const record = playbackRecords.get(playbackId);
+  if (!record) return undefined;
+  const waiter: PlaybackWaiter = {
+    wait: new Set(wait),
+    onWake,
+    record,
+    timer: undefined,
+  };
+  let set = playbackWaiters.get(playbackId);
+  if (!set) {
+    set = new Set();
+    playbackWaiters.set(playbackId, set);
+  }
+  set.add(waiter);
+  waiter.timer = window.setTimeout(() => {
+    dropPlaybackWaiter(playbackId, waiter);
+    waiter.onWake(waiter.record, false);
+  }, Math.max(0, timeoutMs));
+  return () => dropPlaybackWaiter(playbackId, waiter);
+}
+
+/** `?wait=&timeout=` 的解析结论。 */
+function parseWaitQuery(
+  waitRaw: string | null,
+  timeoutRaw: string | null,
+):
+  | { kind: 'none' }
+  | { kind: 'ok'; wait: PlaybackStatus[]; timeoutMs: number }
+  | { kind: 'error'; error: string } {
+  if (waitRaw === null && timeoutRaw === null) return { kind: 'none' };
+  if (waitRaw === null || timeoutRaw === null) {
+    return { kind: 'error', error: 'wait and timeout must be used together' };
+  }
+  const wait = waitRaw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s !== '');
+  const bad = wait.find((s) => !isPlaybackStatus(s));
+  if (wait.length === 0 || bad !== undefined) {
+    return { kind: 'error', error: `invalid wait status: ${bad ?? waitRaw}` };
+  }
+  if (!/^\d+$/.test(timeoutRaw)) {
+    return { kind: 'error', error: `invalid timeout (expect 0..${MAX_PLAYBACK_WAIT_MS})` };
+  }
+  const timeoutMs = Number(timeoutRaw);
+  if (!Number.isFinite(timeoutMs) || timeoutMs > MAX_PLAYBACK_WAIT_MS) {
+    return { kind: 'error', error: `invalid timeout (expect 0..${MAX_PLAYBACK_WAIT_MS})` };
+  }
+  return { kind: 'ok', wait: wait as PlaybackStatus[], timeoutMs };
+}
+
+/* ------------------------------------------------------------------ 睡觉 */
+
+/**
+ * 睡觉（host 半侧内存态）：与占用锁同一层——「这只宠物此刻不归日常流程管」的会话状态，
+ * 重启即空、不进配置。三段动画名由宿主挑好写进 pets.<id>.sleep，渲染端只照此播。
+ * 不负责渲染：播放与时机由前端执行（视频播完只有它知道）。
+ * 必须始终成立：进睡时三段名字一起写定；醒来只清状态，不留半套。
+ */
+type SleepSetNames = { start: string; loop: string; end: string };
+
+/** petId → 本次睡觉挑中的那套名字。 */
+const sleepSets = new Map<string, SleepSetNames>();
+
+/** 文案池收窄：非数组、非字符串项一律丢弃。 */
+function textPool(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((x): x is string => typeof x === 'string' && x !== '') : [];
+}
+
+/** 条目级睡觉文案（配置已校验；空池 = 没配，调用方据此不弹）。 */
+function sleepTextsOf(conf: Record<string, unknown>): { start: string[]; end: string[]; refuse: string[] } {
+  return {
+    start: textPool(conf.sleepStartTexts),
+    end: textPool(conf.sleepEndTexts),
+    refuse: textPool(conf.sleepRefuseTexts),
+  };
+}
+
+/** 从池里随机挑一句；空池返回 undefined。 */
+function pickSleepText(pool: readonly string[]): string | undefined {
+  return pool.length > 0 ? pool[Math.floor(Math.random() * pool.length)] : undefined;
+}
+
+/**
+ * 从成品 animations.sleep 里挑一套：外层整套随机，三段各自在候选数组里随机挑一个。
+ * 三段必须来自同一套（否则蹲着入睡、趴着醒来），所以整轮挑选只有一次随机数决定套。
+ */
+function pickSleepNames(animations: unknown): SleepSetNames | null {
+  const conf = animations && typeof animations === 'object' ? (animations as Record<string, unknown>) : {};
+  const sets = Array.isArray(conf.sleep) ? conf.sleep : [];
+  const usable: SleepSetNames[] = [];
+  for (const set of sets) {
+    if (!set || typeof set !== 'object') continue;
+    const entry = set as Record<string, unknown>;
+    const start = textPool(entry.start);
+    const loop = textPool(entry.loop);
+    const end = textPool(entry.end);
+    if (!start.length || !loop.length || !end.length) continue;
+    usable.push({
+      start: start[Math.floor(Math.random() * start.length)],
+      loop: loop[Math.floor(Math.random() * loop.length)],
+      end: end[Math.floor(Math.random() * end.length)],
+    });
+  }
+  if (!usable.length) return null;
+  return usable[Math.floor(Math.random() * usable.length)];
+}
+
+/** 这只宠物此刻是否在睡。 */
+function isSleeping(petId: string): boolean {
+  return sleepSets.has(petId);
+}
+
+/** 本次睡觉挑中的那套名字；没睡时 null。 */
+function sleepSetOf(petId: string): SleepSetNames | null {
+  return sleepSets.get(petId) ?? null;
+}
+
+/** 进睡。已经在睡时保持原套、不重写叶子；返回这次是否真的进入了睡觉状态。 */
+function enterSleep(petId: string, set: SleepSetNames): boolean {
+  if (sleepSets.has(petId)) return false;
+  sleepSets.set(petId, set);
+  writePet(petId, 'sleep', { sleeping: true, ...set });
+  return true;
+}
+
+/** 醒来。返回这次是否真的从睡眠状态退出（没在睡 = 幂等空操作）。 */
+function wakeSleep(petId: string): boolean {
+  if (!sleepSets.delete(petId)) return false;
+  writePet(petId, 'sleep', { sleeping: false });
+  return true;
+}
+
+/** 当前是否被占用锁冻结（与渲染端同口径：expiresAt 已过 = 没锁）。 */
+function isLocked(petId: string): boolean {
+  const leaf = pets[petId]?.lock?.data as { locked?: unknown; expiresAt?: unknown } | undefined;
+  if (!leaf || leaf.locked !== true) return false;
+  return typeof leaf.expiresAt === 'number' && leaf.expiresAt > Date.now();
+}
+
+/**
+ * 睡觉闸门（手动触发与第三方调用共用）：在睡 → 弹一句拒绝台词并返回 true（调用方据此拒绝）；
+ * 否则返回 false。持锁时让路：取锁时已经把宠物叫醒，这里只兑底竞态。
+ * 拒绝台词写进 say 且 anim: false——睡觉期间不换动画，只弹气泡。
+ */
+function sleepBlocked(petId: string): boolean {
+  if (!isSleeping(petId)) return false;
+  if (isLocked(petId)) return false;
+  const text = pickSleepText(sleepTextsOf(petEntry(petId)).refuse);
+  if (text !== undefined) writePet(petId, 'say', { text, anim: false });
+  return true;
+}
+
 /* -------------------------------------------------------------------- LLM */
 
 let llmSeq = 0;
@@ -494,6 +1377,8 @@ function startWhisperLoop(): void {
       for (const p of currentPets()) {
         const id = typeof p.id === 'string' ? p.id : '';
         if (!id || p.whisperEnabled !== true) continue;
+        // 睡觉：不生成也不补（与占用锁同一口径，醒来的下一拍立刻补一句）
+        if (isSleeping(id)) continue;
         const r = await generateWhisper(id);
         if (r.ok) writePet(id, 'say', r.image ? { text: r.text, image: r.image } : { text: r.text });
         else console.warn('[dsh-pet] 碎碎念失败 reason=' + r.reason + (r.message ? ' ' + r.message : ''));
@@ -503,6 +1388,53 @@ function startWhisperLoop(): void {
 }
 
 let elapsed = 0;
+
+/**
+ * 梦话周期：只对正在睡的宠物，按各自条目的 eventsRefreshSec.sleepTalk 排。
+ * 与碎碎念同一个形态（固定拍 + 逐宠物比对 lastAt）。
+ */
+const SLEEP_TALK_DEFAULT_SEC = 60;
+const sleepTalkLastAt = new Map<string, number>();
+let sleepTalkTimer: ReturnType<typeof setInterval> | null = null;
+
+function sleepTalkPeriodSec(conf: Record<string, unknown>): number {
+  const table = conf.eventsRefreshSec as Record<string, unknown> | undefined;
+  const v = table?.sleepTalk;
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : SLEEP_TALK_DEFAULT_SEC;
+}
+
+/** 生成并写一句梦话：只用人设，不配图、不念、不换动画（say 显式 anim: false）。 */
+async function publishSleepTalk(petId: string): Promise<boolean> {
+  const ai = aiSettings();
+  if (!ai.enabled) return false;
+  const r = await callLlm({
+    kind: 'whisper',
+    system: personaOf(petId),
+    messages: [{ role: 'user', content: SLEEP_TALK_INSTRUCTION }],
+    maxTokens: ai.maxTokens,
+  });
+  if (!r.ok) return false;
+  writePet(petId, 'say', { text: r.text, anim: false });
+  return true;
+}
+
+function startSleepTalkLoop(): void {
+  if (sleepTalkTimer !== null) clearInterval(sleepTalkTimer);
+  sleepTalkTimer = setInterval(() => {
+    void (async () => {
+      const now = Date.now();
+      for (const petId of [...sleepSets.keys()]) {
+        const entry = petEntry(petId);
+        if (entry.whisperEnabled !== true) continue;
+        const sec = sleepTalkPeriodSec(entry);
+        if (now - (sleepTalkLastAt.get(petId) ?? 0) < sec * 1000) continue;
+        sleepTalkLastAt.set(petId, now);
+        await publishSleepTalk(petId);
+      }
+    })();
+  }, 1000);
+}
+
 
 /* ------------------------------------------------------------ 触摸层跟随 */
 
@@ -518,6 +1450,10 @@ const TOUCH_HIT_SELECTORS = [
   '.dsh-pet-hit',
   '.dsh-pet-menu-column',
   '.dsh-pet-chat',
+  // 待办/笔记面板气泡：本身就是可交互面板（内部有按钮/输入框），必须上报触摸窗口，
+  // 否则 Android 原生触摸层不会覆盖它们，点击会穿透到桌面。
+  '.dsh-pet-note-bubble.is-on',
+  '.dsh-pet-todo-bubble.is-on',
   '.dsh-pet-bubble.is-clickable',
 ];
 /** 上报节流（ms）：60fps 每帧一次 updateViewLayout 会把 WindowManager 压垮，整机点按发飘 */
@@ -703,9 +1639,35 @@ function readBody(init?: RequestInit): Record<string, unknown> {
   }
 }
 
+/** 睡觉期间要拒绝的端点（打扰类）。语义与上游 routes/index.ts 的 sleepGated 同一口径。 */
+function sleepGated(rest: string, method: string): boolean {
+  if (rest === '/chat' && method === 'POST') return true;
+  if (rest === '/todos') return method === 'POST' || method === 'DELETE';
+  if (rest === '/notes') return method === 'POST' || method === 'DELETE';
+  return (
+    rest === '/anim' ||
+    rest === '/whisper' ||
+    rest === '/balance' ||
+    rest === '/broadcast' ||
+    rest === '/bubble/clear' ||
+    rest === '/menu/click' ||
+    rest === '/voice' ||
+    rest === '/environment'
+  );
+}
+
 async function handleApi(url: URL, init?: RequestInit): Promise<Response> {
-  const p = url.pathname.slice(API.length);
+  const p = matchApi(url.pathname);
+  if (p === null) return json({ ok: false, reason: 'not-found' }, 404);
   const method = (init?.method ?? 'GET').toUpperCase();
+
+  // 睡觉闸门：只列「打扰类」端点——刻意用白名单而不是黑名单，新增端点默认放行，
+  // 不会因为忘了排除而把维护动作（改显示位置、重载配置）或拖拽链路（/position、/throw）一起锁死；
+  // 反过来，漏列一个打扰端点只是它还能用，不会造成「宠物叫不醒」。
+  if (sleepGated(p, method)) {
+    const gatedPet = q(url, 'pet') || 'main';
+    if (sleepBlocked(gatedPet)) return json({ ok: false, reason: 'sleeping', message: '桌宠正在睡觉，先叫醒它' }, 200);
+  }
 
   // ---- 读状态 ----
   if (p === '/state' && method === 'GET') {
@@ -820,14 +1782,226 @@ async function handleApi(url: URL, init?: RequestInit): Promise<Response> {
     if (typeof body.url === 'string' && body.url) data.url = body.url;
     if (data.name === undefined && data.url === undefined) return json({ ok: false, reason: 'bad-request' }, 400);
     if (body.facing === 'left' || body.facing === 'right') data.facing = body.facing;
-    const playbackId = 'pb-' + ++counter;
+    const playbackId = createPlayback(petId, typeof data.name === 'string' ? data.name : String(data.url ?? '')).playbackId;
     data.playbackId = playbackId;
     writePet(petId, 'anim', data);
     return json({ ok: true, playbackId });
   }
   if (p.startsWith('/playback/') && p.endsWith('/report') && method === 'POST') {
+    const repId = decodeURIComponent(p.slice('/playback/'.length, -'/report'.length));
+    const rb = readBody(init);
+    const outcome = reportPlayback(repId, rb.status, rb.reason);
+    if (outcome === 'unknown') return json({ ok: false, reason: 'unknown-playback', message: 'unknown playback' }, 200);
+    if (outcome === 'invalid') return json({ ok: false, reason: 'bad-request', message: 'invalid status' }, 200);
     return json({ ok: true });
   }
+  if (p.startsWith('/playback/') && method === 'GET' && !p.endsWith('/report')) {
+    const m = /^\/playback\/([^/]+)$/.exec(p);
+    if (!m) return json({ ok: false, reason: 'bad-request', message: 'invalid status' }, 400);
+    const playbackId = decodeURIComponent(m[1] ?? '');
+    const record = playbackRecords.get(playbackId);
+    if (!record) return json({ ok: false, error: 'unknown playback', reason: 'unknown-playback', message: 'unknown playback' }, 200);
+    const parsed = parseWaitQuery(url.searchParams.get('wait'), url.searchParams.get('timeout'));
+    if (parsed.kind === 'error') return json({ ok: false, reason: 'bad-request', message: parsed.error }, 400);
+    if (parsed.kind === 'none') return json({ ...record, matched: false });
+    if (parsed.wait.includes(record.status)) return json({ ...record, matched: true });
+    return await new Promise<Response>((resolveWait) => {
+      let settled = false;
+      const settle = (result: Response): void => {
+        if (settled) return;
+        settled = true;
+        resolveWait(result);
+      };
+      const cancel = waitPlaybackRecord(playbackId, parsed.wait, parsed.timeoutMs, (r, matched) => {
+        settle(json({ ...r, matched }));
+      });
+      if (cancel === undefined) {
+        settle(json({ ok: false, error: 'unknown playback', reason: 'unknown-playback', message: 'unknown playback' }, 200));
+        return;
+      }
+      if (init?.signal !== undefined && init.signal !== null) {
+        const onAbort = (): void => {
+          cancel();
+          settle(json({ ok: false, reason: 'aborted' }, 200));
+        };
+        if (init.signal.aborted) {
+          onAbort();
+          return;
+        }
+        init.signal.addEventListener('abort', onAbort, { once: true } as AddEventListenerOptions);
+      }
+    });
+  }
+
+  // ---- 待办 / 笔记：全局数据（不分宠物），带 ?pet= 时归睡眠闸门管 ----
+  if (p === '/todos' && method === 'GET') {
+    const counts = new Map<string, number>();
+    for (const n of loadNotesList()) {
+      if (n.todoId !== null) counts.set(n.todoId, (counts.get(n.todoId) ?? 0) + 1);
+    }
+    const list = loadTodosList().map((todo) => ({ ...todo, noteCount: counts.get(todo.id) ?? 0 }));
+    return json({ ok: true, todos: list });
+  }
+  if (p === '/todos' && method === 'POST') {
+    const raw = readBody(init);
+    const text = normalizeTodoText(raw.text);
+    if (text === null) return json({ ok: false, reason: 'bad-request', message: 'text 必须是非空字符串，最多 200 个字符' }, 200);
+    const due = normalizeTodoDueAt(raw.dueAt);
+    if (!due.ok) return json({ ok: false, reason: 'bad-request', message: 'dueAt 必须是毫秒时间戳或 null' }, 200);
+    const todo = createTodo(text, due.value);
+    if (todo === null) return json({ ok: false, reason: 'internal-error', message: 'dsh-pet: 待办读写失败' }, 200);
+    return json({ ok: true, todo });
+  }
+  if (p.startsWith('/todos/') && (method === 'PATCH' || method === 'DELETE')) {
+    const id = decodeURIComponent(p.slice('/todos/'.length));
+    if (id === '' || id.includes('/')) return json({ ok: false, reason: 'bad-request', message: 'todo id 不合法' }, 200);
+    if (method === 'PATCH') {
+      const raw = readBody(init);
+      const patch: { text?: string; dueAt?: number | null; done?: boolean } = {};
+      if (Object.prototype.hasOwnProperty.call(raw, 'text')) {
+        const text = normalizeTodoText(raw.text);
+        if (text === null) return json({ ok: false, reason: 'bad-request', message: 'text / dueAt / done 至少一个字段不合法' }, 200);
+        patch.text = text;
+      }
+      if (Object.prototype.hasOwnProperty.call(raw, 'dueAt')) {
+        const due = normalizeTodoDueAt(raw.dueAt);
+        if (!due.ok) return json({ ok: false, reason: 'bad-request', message: 'text / dueAt / done 至少一个字段不合法' }, 200);
+        patch.dueAt = due.value;
+      }
+      if (Object.prototype.hasOwnProperty.call(raw, 'done')) {
+        if (typeof raw.done !== 'boolean') return json({ ok: false, reason: 'bad-request', message: 'text / dueAt / done 至少一个字段不合法' }, 200);
+        patch.done = raw.done;
+      }
+      if (Object.keys(patch).length === 0) return json({ ok: false, reason: 'bad-request', message: '没有可更新的字段' }, 200);
+      const todo = updateTodo(id, patch);
+      if (todo === null) return json({ ok: false, reason: 'todo-not-found', message: '没有这条待办' }, 200);
+      return json({ ok: true, todo });
+    }
+    const removed = removeTodo(id);
+    detachNotesFromTodo(id);
+    return json({ ok: true, removed });
+  }
+
+  if (p === '/notes' && method === 'GET') {
+    return json({ ok: true, notes: loadNotesList() });
+  }
+  if (p === '/notes' && method === 'POST') {
+    const raw = readBody(init);
+    const title = Object.prototype.hasOwnProperty.call(raw, 'title') ? normalizeNoteTitle(raw.title) : DEFAULT_NOTE_TITLE;
+    if (title === null) return json({ ok: false, reason: 'bad-request', message: 'title 必须是不超过 100 个字符的字符串' }, 200);
+    const body = Object.prototype.hasOwnProperty.call(raw, 'body') ? normalizeNoteBody(raw.body) : '';
+    if (body === null) return json({ ok: false, reason: 'bad-request', message: 'body 必须是不超过 5000 个字符的字符串' }, 200);
+    const category = normalizeNoteCategory(raw.category);
+    if (!category.ok) return json({ ok: false, reason: 'bad-request', message: 'category 必须是不超过 32 个字符的字符串或 null' }, 200);
+    const todoId = normalizeNoteTodoId(raw.todoId);
+    if (!todoId.ok) return json({ ok: false, reason: 'bad-request', message: 'todoId 必须是字符串或 null' }, 200);
+    if (todoId.value !== null && !loadTodosList().some((t) => t.id === todoId.value)) {
+      return json({ ok: false, reason: 'bad-request', message: 'todoId 指向的待办不存在' }, 200);
+    }
+    if (Object.prototype.hasOwnProperty.call(raw, 'isPinned') && typeof raw.isPinned !== 'boolean') {
+      return json({ ok: false, reason: 'bad-request', message: 'isPinned 必须是布尔值' }, 200);
+    }
+    const note = createNote({
+      title,
+      body,
+      category: category.value,
+      todoId: todoId.value,
+      isPinned: raw.isPinned === true,
+    });
+    if (note === null) return json({ ok: false, reason: 'internal-error', message: 'dsh-pet: 笔记读写失败' }, 200);
+    return json({ ok: true, note });
+  }
+  if (p.startsWith('/notes/') && (method === 'PATCH' || method === 'DELETE')) {
+    const id = decodeURIComponent(p.slice('/notes/'.length));
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) return json({ ok: false, reason: 'bad-request', message: 'note id 不合法' }, 200);
+    if (method === 'PATCH') {
+      const raw = readBody(init);
+      const patch: {
+        title?: string;
+        body?: string;
+        category?: string | null;
+        isPinned?: boolean;
+        isArchived?: boolean;
+        todoId?: string | null;
+      } = {};
+      if (Object.prototype.hasOwnProperty.call(raw, 'title')) {
+        const t = normalizeNoteTitle(raw.title);
+        if (t === null) return json({ ok: false, reason: 'bad-request', message: '至少一个字段不合法' }, 200);
+        patch.title = t;
+      }
+      if (Object.prototype.hasOwnProperty.call(raw, 'body')) {
+        const b = normalizeNoteBody(raw.body);
+        if (b === null) return json({ ok: false, reason: 'bad-request', message: '至少一个字段不合法' }, 200);
+        patch.body = b;
+      }
+      if (Object.prototype.hasOwnProperty.call(raw, 'category')) {
+        const c = normalizeNoteCategory(raw.category);
+        if (!c.ok) return json({ ok: false, reason: 'bad-request', message: '至少一个字段不合法' }, 200);
+        patch.category = c.value;
+      }
+      if (Object.prototype.hasOwnProperty.call(raw, 'isPinned')) {
+        if (typeof raw.isPinned !== 'boolean') return json({ ok: false, reason: 'bad-request', message: '至少一个字段不合法' }, 200);
+        patch.isPinned = raw.isPinned;
+      }
+      if (Object.prototype.hasOwnProperty.call(raw, 'isArchived')) {
+        if (typeof raw.isArchived !== 'boolean') return json({ ok: false, reason: 'bad-request', message: '至少一个字段不合法' }, 200);
+        patch.isArchived = raw.isArchived;
+      }
+      if (Object.prototype.hasOwnProperty.call(raw, 'todoId')) {
+        const t = normalizeNoteTodoId(raw.todoId);
+        if (!t.ok) return json({ ok: false, reason: 'bad-request', message: '至少一个字段不合法' }, 200);
+        patch.todoId = t.value;
+      }
+      if (Object.keys(patch).length === 0) return json({ ok: false, reason: 'bad-request', message: '没有可更新的字段' }, 200);
+      if (patch.todoId !== undefined && patch.todoId !== null && !loadTodosList().some((t) => t.id === patch.todoId)) {
+        return json({ ok: false, reason: 'bad-request', message: 'todoId 指向的待办不存在' }, 200);
+      }
+      const note = updateNote(id, patch);
+      if (note === null) return json({ ok: false, reason: 'note-not-found', message: '没有这篇笔记' }, 200);
+      return json({ ok: true, note });
+    }
+    return json({ ok: true, removed: removeNote(id) });
+  }
+
+  // ---- 其余端点 ----
+  if (p === '/balance/providers' && method === 'GET') {
+    return json({ ok: true, providers: [] });
+  }
+  if (p === '/voice/speak' && method === 'POST') {
+    return json({ ok: false, reason: 'unsupported', message: '安卓端未接入语音合成（TTS）' }, 200);
+  }
+  if (p === '/voice/hear' && method === 'POST') {
+    return json({ ok: false, reason: 'unsupported', message: '安卓端暂不支持语音输入（WebView 无麦克风录音链路）' }, 200);
+  }
+  if (p === '/voice/hear-providers' && method === 'GET') {
+    return json({ ok: true, providers: [] });
+  }
+  if (p === '/reveal' && method === 'POST') {
+    return json({ ok: true, revealed: false, reason: 'unsupported' });
+  }
+  if (p === '/focus-browser' && method === 'POST') {
+    return json({ ok: true });
+  }
+  if (p === '/environment' && method === 'POST') {
+    const petId = q(url, 'pet').trim();
+    const fresh = url.searchParams.get('fresh') === '1';
+    const byIp = url.searchParams.get('ip') === '1';
+    const facts = await currentEnvironment({ fresh, ...(byIp ? { city: '' } : {}) });
+    const body: Record<string, unknown> = { ok: true };
+    if (facts.region !== undefined) body.region = facts.region;
+    if (facts.city !== undefined) body.city = facts.city;
+    if (facts.weather !== undefined) body.weather = facts.weather;
+    if (petId === '') return json(body);
+    writeSection('env', {
+      ...(facts.region !== undefined ? { region: facts.region } : {}),
+      ...(facts.city !== undefined ? { city: facts.city } : {}),
+      ...(facts.weather !== undefined ? { weather: facts.weather } : {}),
+      petId,
+      ts: Date.now(),
+    });
+    return json({ ...body, petId });
+  }
+
   if (p === '/pose/report' && method === 'POST') {
     return json({ ok: true });
   }
@@ -859,13 +2033,44 @@ async function handleApi(url: URL, init?: RequestInit): Promise<Response> {
   if (p === '/lock' && method === 'POST') {
     const petId = q(url, 'pet') || 'main';
     const lockId = 'lk-' + ++counter;
-    writePet(petId, 'lock', { locked: true, expiresAt: Date.now() + 30000 });
-    return json({ ok: true, lockId, expiresAt: Date.now() + 30000 });
+    const expiresAt = Date.now() + 30000;
+    writePet(petId, 'lock', { locked: true, expiresAt });
+    // 取锁就把睡着的宠物叫醒：否则它会带着睡姿被指挥
+    wakeSleep(petId);
+    return json({ ok: true, lockId, expiresAt });
   }
   if (p === '/lock/release' && method === 'POST') {
     const petId = q(url, 'pet') || 'main';
     writePet(petId, 'lock', { locked: false });
     return json({ ok: true });
+  }
+
+  // ---- 睡觉 ----
+  if (p === '/sleep' && method === 'POST') {
+    const petId = q(url, 'pet') || 'main';
+    const entry = petEntry(petId);
+    // 锁在睡之前：锁 = 第三方接管，占用期间不允许再睡下
+    if (isLocked(petId)) return json({ ok: false, reason: 'locked', message: '这只桌宠正被占用，不能睡觉' }, 200);
+    const names = pickSleepNames(entry.animations);
+    if (names === null) {
+      return json({ ok: false, reason: 'no-sleep-animations', message: '这只宠物没有配置睡觉动画（animations.sleep）' }, 200);
+    }
+    const changed = enterSleep(petId, names);
+    // 入睡台词只在真的进入睡眠时弹一次（幂等重复调用不该重复说话）
+    if (changed) {
+      const text = pickSleepText(sleepTextsOf(entry).start);
+      if (text !== undefined) writePet(petId, 'say', { text, anim: false });
+    }
+    const active = sleepSetOf(petId) ?? names;
+    return json({ ok: true, sleeping: true, changed, start: active.start, loop: active.loop, end: active.end });
+  }
+  if (p === '/wake' && method === 'POST') {
+    const petId = q(url, 'pet') || 'main';
+    const entry = petEntry(petId);
+    const changed = wakeSleep(petId);
+    const text = pickSleepText(sleepTextsOf(entry).end);
+    if (text !== undefined) writePet(petId, 'say', { text, anim: false });
+    return json({ ok: true, sleeping: false, changed });
   }
 
   // ---- 配置 ----
@@ -886,7 +2091,7 @@ async function handleApi(url: URL, init?: RequestInit): Promise<Response> {
     userConfig = next;
     native.writeUserConfig(JSON.stringify(next, null, 2));
     writeSection('config', {});
-    return json({ ok: true });
+    return json(mergedConfig());
   }
   if (p === '/config' && method === 'PUT') {
     const body = readBody(init);
@@ -939,6 +2144,10 @@ async function handleApi(url: URL, init?: RequestInit): Promise<Response> {
     const file = decodeURIComponent(slash >= 0 ? rest.slice(slash + 1) : rest);
     return realFetch('webm/' + encodeURIComponent(file), { cache: 'default' });
   }
+  if (p.startsWith('/sound/')) {
+    const file = decodeURIComponent(p.slice('/sound/'.length));
+    return realFetch('sound/' + encodeURIComponent(file), { cache: 'default' });
+  }
 
   return json({ ok: false, reason: 'not-found' }, 404);
 }
@@ -956,7 +2165,8 @@ function installFetch(): void {
     } catch {
       return realFetch(input as RequestInfo, init);
     }
-    if (!url.pathname.startsWith(API + '/')) return realFetch(input as RequestInfo, init);
+    const rest = matchApi(url.pathname);
+    if (rest === null) return realFetch(input as RequestInfo, init);
     try {
       return await handleApi(url, init);
     } catch (e) {
@@ -1007,6 +2217,7 @@ export async function startHost(): Promise<void> {
   // 首拉基线由渲染层负责；这里只保证配置与定时任务就绪
   writeSection('notify', {});
   startWhisperLoop();
+  startSleepTalkLoop();
   startPoseLoop();
   installPointerProbe();
   applyUiPrefs();
@@ -1050,7 +2261,14 @@ window.__dshPetHome = (): void => {
 /** 大小调节：delta 为归一化比例增量（如 +0.05 / -0.05），结果夹取到 0.40~0.90 后落盘并刷新渲染层。 */
 window.__dshPetSize = (delta: number): void => {
   const ui = uiSettings();
-  const next = Math.min(PET_RATIO_MAX, Math.max(PET_RATIO_MIN, Math.round((ui.sizeRatio + (Number.isFinite(delta) ? delta : 0)) * 1000) / 1000));
+  // 参数两种形态（与线上 bundle 同一口径）：落在 [0.35, 0.95] 区间内按「目标比例」解（通知栏进度条
+  // 直接设档位），否则按「增量」解（通知栏 +/- 按钮）。夹取区间同为 0.40~0.90。
+  const ev = Number.isFinite(delta) ? delta : 0;
+  const absolute = ev >= 0.35 && ev <= 0.95;
+  const next = Math.min(
+    PET_RATIO_MAX,
+    Math.max(PET_RATIO_MIN, Math.round((absolute ? ev : ui.sizeRatio + ev) * 1000) / 1000),
+  );
   if (next === ui.sizeRatio) return;
   let raw: Record<string, unknown> = {};
   try {

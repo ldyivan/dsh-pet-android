@@ -27,16 +27,19 @@ import {
   readPosition,
   readThrow,
   readLock,
+  readSleep,
   readWorkStatus,
   takeChanged,
   type PollState,
   type PositionMode,
   type SayCue,
   type LockState,
+  type SleepState,
   type PetFacing,
 } from '../shared/state';
 import { WORK_STATUS_INDEX, type WorkStatusSnapshot } from '../shared/work-status';
 import { makeBalanceBubble, makeWhisperBubble } from './bubble';
+import { createSleepMachine, type SleepMachine } from './sleep-machine';
 import { clickScore, SCORE_MIN_SPEED, mountScorePopup, spawnScoreBurst } from '../shared/score-popup';
 import {
   CANVAS_H,
@@ -54,6 +57,7 @@ import {
   displayMenuBranch,
   mountContextMenu,
   isNoMirrorAnimation,
+  isSleepAllowedAction,
   readMenuItems,
   MENU_CSS,
   type MenuLeaf,
@@ -229,6 +233,8 @@ export function makePetUI(rt: {
     throwCueTick,
     lock,
     lockTick,
+    sleep,
+    sleepTick,
     menuItemsRef,
     arena,
   }: {
@@ -268,6 +274,10 @@ export function makePetUI(rt: {
      *  这里自己定时解除（见 shared/state.ts 的 readLock）。 */
     lock?: LockState;
     lockTick: number;
+    /** 本宠物的「睡觉」状态（宿主写进 pets.<id>.sleep 叶子；容器从 S 分发下来）。
+     *  三段动画名由宿主挑定，渲染端照此播「开始→循环→起来」；醒来后回随机链。 */
+    sleep?: SleepState;
+    sleepTick: number;
     /** 第三方菜单项（/state 的 sections.menu 快照）。传 ref 而不是值：**只在右键那一刻**读，
      *  注册表变化不需要重渲染任何宠物（菜单本来就是打开时现拼的）。 */
     menuItemsRef: ReactNS.MutableRefObject<MenuMoreItem[]>;
@@ -357,6 +367,10 @@ export function makePetUI(rt: {
     // **用 ref 而不是 state**：冻结/解冻只影响"播什么、动不动"，不参与渲染；而随机链入口
     // （pickNext）与几个事件 effect 都在更早的闭包里读它，读 ref 才是"此刻"。
     const frozenRef = useRef(lock?.locked === true && lock.expiresAt > Date.now());
+    // ---- 睡觉（宿主写叶子、渲染端执行）----
+    // 状态机必须放 ref：它持有「当前阶段」，放函数体局部变量会在每次渲染重建，睡觉状态当场丢失
+    // （视频还在睡姿、菜单却显示「睡觉」，点它也不叫醒）。
+    const sleepMachineRef = useRef<SleepMachine | null>(null);
     /** 解冻定时器：宿主不会到点推送"锁没了"，这里按叶子里的 expiresAt 自己解除 */
     const lockTimerRef = useRef<number | null>(null);
     const dragRef = useRef({
@@ -704,6 +718,8 @@ export function makePetUI(rt: {
       // （用户右键「查看余额」/ `/balance` 命令——用户交互优先，这是既定口径）。
       // 判在 tick 消费**之后**：占用期间这一拍就当过去了，解冻后不补播（事件是瞬时的）。
       if (frozenRef.current && !balanceManual) return;
+      // 睡觉一票否决：睡着一律不播，手动请求也不打断睡姿（与上游同一口径）。
+      if (sleepMachine().sleeping()) return;
       if (!balance || !balance.ok) return;
       if (!cfg.balanceEnabled && !balanceManual) return; // 自动轮询受开关门控；手动无条件通过
       const p = balancePercent(balance);
@@ -756,6 +772,8 @@ export function makePetUI(rt: {
       prevNoticeRef.current = balanceNoticeTick;
       // 占用锁：同上面那条余额事件——自动来源不看，手动请求照常（用户问了就得有答复）
       if (frozenRef.current && !balanceManual) return;
+      // 睡觉一票否决：睡着不弹说明（手动也不弹）。
+      if (sleepMachine().sleeping()) return;
       if (!balance || balance.ok) return;
       setBubbleOn(true);
       if (bubbleTimerRef.current !== null) window.clearTimeout(bubbleTimerRef.current);
@@ -782,6 +800,8 @@ export function makePetUI(rt: {
       // 注意这里不挡宿主：`sections.workStatus` 是所有宠物共用一份，宿主"跳过写入"会连带静音
       // 别的宠物（issue #122 要的是"只控制指定 main"），所以按宠物在渲染端忽略。
       if (frozenRef.current) return;
+      // 睡觉：同样不响应工作状态（不换动画、不弹文案）；醒来后由下一次状态变化重新对齐
+      if (sleepMachine().sleeping()) return;
       if (!workStatus || workStatus.state === null) {
         // 调试：状态回空闲（仅打印切换日志；动画改成"播完即停"，见下）
         console.log(
@@ -918,7 +938,8 @@ export function makePetUI(rt: {
       }
       if (animCue.name === undefined) return;
       // keepFacing：显式指定的朝向优先于"文字类强制朝左"那条镜像修正
-      handleMenuAction({ label: animCue.name, anim: animCue.name }, animCue.playbackId, explicitFacing);
+      // 第四个参数 = 宿主指令：来自 pets.<id>.anim 的点播，不按「用户点击」判睡觉
+      handleMenuAction({ label: animCue.name, anim: animCue.name }, animCue.playbackId, explicitFacing, true);
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [animCueTick]);
 
@@ -940,6 +961,15 @@ export function makePetUI(rt: {
       applyThrowCue(throwCue.angle, throwCue.power);
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [throwCueTick]);
+
+    // 睡觉（宿主写叶子、渲染端执行）：只在叶子变化时推一次（未变化的重渲染不重播动画）。
+    const prevSleepSeqRef = useRef(0);
+    useEffect(() => {
+      if (!sleep || sleepTick === prevSleepSeqRef.current) return;
+      prevSleepSeqRef.current = sleepTick;
+      sleepMachine().apply(sleep);
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [sleepTick]);
 
     /** 收起说话气泡（`POST /bubble/clear` 的落点）。
      *  **只动气泡**：正在播的动画、余额气泡、工作状态气泡都不碰——气泡与动作是两把锁、
@@ -964,7 +994,8 @@ export function makePetUI(rt: {
     // （按素材根拼路径取），url = 第三方自带的完整地址（直接用）。判别位在字段名上，不靠嗅探。
     const triggerWhisper = (text: string, image?: string, url?: string, duration?: number, anim?: boolean) => {
       let name: string | null = null;
-      if (anim !== false) {
+      // 睡着时只弹气泡、不换动画：梦话与命令气泡都要显示，但睡姿不能被打断
+      if (anim !== false && !sleepMachine().sleeping()) {
         const pool = petAnims.events?.whisper;
         if (!pool || pool.length === 0) {
           console.error('[dsh-pet] 配置缺少 animations.events.whisper，无法播放碎碎念动画');
@@ -1007,12 +1038,37 @@ export function makePetUI(rt: {
       return () => window.removeEventListener('resize', onResize);
     }, []);
 
+    /** 收掉任务状态气泡（睡觉/冻结一生效就收，醒来不补亮）。 */
+    const clearWorkBubble = () => {
+      if (workBubbleTimerRef.current !== null) window.clearTimeout(workBubbleTimerRef.current);
+      workBubbleTimerRef.current = null;
+      setWorkBubbleOn(false);
+    };
+
+    /** 睡觉状态机（惰性造：它依赖的 pickNext/stopMove 在下方定义，调用发生在渲染之后）。 */
+    const sleepMachine = (): SleepMachine =>
+      (sleepMachineRef.current ??= createSleepMachine({
+        play: (name, once) => {
+          setOnce(once);
+          setAnim(name);
+          setSeq((v) => v + 1);
+        },
+        stopMotion: () => stopMove(),
+        hideWork: () => clearWorkBubble(),
+        pickNext: () => pickNext(),
+        log: (message) => {
+          console.log('[dsh-pet] ' + new Date().toTimeString().slice(0, 8) + ' pet=' + cfg.id + ' ' + message);
+        },
+      }));
+
     // ---- 动画链：播完按权重选下一个 ----
     const pickNext = () => {
       // 占用锁（issue #122 第 4 项）：锁生效时**不掷骰**。这里是随机链的**唯一**入口
       // （只有动画播完才会走到），所以一句判断就把随机动画、随机转向、自主走位一起停住——
       // 宠物停在最后一帧，等持锁者的下一条指令（那走 /anim，不经这里）。
       if (frozenRef.current) return;
+      // 睡觉：随机链彻底停住（不掷骰、不转向、不走位），醒来由 applySleep 的 end 段收尾
+      if (sleepMachine().sleeping()) return;
       const animations = petAnims;
       const animationWeights = petWeights;
       const roll = Math.random();
@@ -1076,6 +1132,8 @@ export function makePetUI(rt: {
       // 而不是靠每个调用方都记得先判冻结。解冻路径不受影响：`applyFreeze(false)` 是先把
       // `frozenRef` 置 false 再调这里。
       if (frozenRef.current) return false;
+      // 睡觉期间不恢复档位动画：工作状态照旧在跑，但睡着就是不看不听。
+      if (sleepMachine().sleeping()) return false;
       const ws = workStatusRef.current;
       if (!ws || !ws.state || ws.state === 'success' || ws.state === 'error') return false;
       const pool = petAnims.events?.workStatus;
@@ -1118,6 +1176,8 @@ export function makePetUI(rt: {
       // 把工作状态动画点回来——只要用户在跑任务，冻结就形同虚设。
       // 播放回执已经在上面上报，不受这一行影响。
       if (frozenRef.current) return;
+      // 睡觉的三段推进与「起来播完回随机链」都在状态机里：它说这次 ended 归它管就直接返回。
+      if (sleepMachine().consumeEnded()) return;
       // 事件动画播完：回 idle（与 drag/clicks 同分支，不进入随机链）；气泡由定时器自动消失，与动画解耦
       const isEvent = isEventAnim(animations.events, animRef.current);
       // 工作状态循环护栏：非终态档位（thinking/working/result/waiting）期间，workStatus 事件动画
@@ -2004,6 +2064,16 @@ export function makePetUI(rt: {
     const handleClick = () => {
       const d = dragRef.current;
       if (d.active || d.dragging || justDraggedRef.current) return;
+      // 睡觉的点击路径（与上游 card/runtime 同一口径）：
+      //  · 真睡着（循环中或醒来过渡）：点一下 = 叫醒，不播点击回应动画（这一下的产物是「起来」）；
+      //  · 入睡过渡里被点：这次入睡作废，按普通点击处理（不播「起来」）。
+      const sleepPhase = sleepMachine().phase();
+      if (sleepPhase !== null && sleepPhase !== 'start') {
+        petBridge.clickFeedback?.(cfg.id);
+        void postAction('/dsh-pet-7340/wake?pet=' + encodeURIComponent(cfg.id));
+        return;
+      }
+      if (sleepPhase === 'start') void postAction('/dsh-pet-7340/wake?pet=' + encodeURIComponent(cfg.id));
       // Android：点击音效 + 随机台词（真正的点击才算，拖拽/刚拖完不算）
       petBridge.clickFeedback?.(cfg.id);
       // 积分判定已在 pointerdown（按下即触发）完成：
@@ -2053,7 +2123,41 @@ export function makePetUI(rt: {
     // （无「打开网站」——宠物就在网页里；无「重载配置」——刷新页面即可）。
     /** `keepFacing` = 调用方已**显式指定**朝向（POST /anim 的 facing）：跳过下面"文字类动画
      *  点播前强制朝左"那条镜像修正——显式值优先。右键菜单点播不传（保持原语义）。 */
-    const handleMenuAction = (leaf: MenuLeaf, playbackId?: string, keepFacing = false) => {
+    const handleMenuAction = (leaf: MenuLeaf, playbackId?: string, keepFacing = false, hostInstruction = false) => {
+      // 睡觉：打扰类动作在点击这一刻就拒绝——弹一句台词，什么都不执行。
+      // 放在最前面是有意的：对话弹窗、动作点播都是纯前端行为，宿主闸门拦不到它们。
+      // hostInstruction：宿主写进 pets.<id>.anim 的显式指令（第三方点播/外部驱动）不在此判——
+      // 该不该放行由宿主闸门按「锁优先」决定；渲染端再拦一次会输给叶子到达的时序差。
+      if (
+        !hostInstruction &&
+        sleepMachine().sleeping() &&
+        !frozenRef.current &&
+        !isSleepAllowedAction(leaf.action)
+      ) {
+        const pool = Array.isArray(cfg.sleepRefuseTexts) ? cfg.sleepRefuseTexts : [];
+        const text = pool[Math.floor(Math.random() * pool.length)];
+        if (text !== undefined) {
+          setWhisperText(text);
+          setWhisperImage(undefined);
+          setWhisperUrl(undefined);
+          setWhisperBubbleOn(true);
+          if (whisperBubbleTimerRef.current !== null) window.clearTimeout(whisperBubbleTimerRef.current);
+          whisperBubbleTimerRef.current = window.setTimeout(() => setWhisperBubbleOn(false), BUBBLE_DURATION_MS);
+        }
+        return;
+      }
+      if (leaf.action === 'sleep' || leaf.action === 'wake') {
+        // 睡觉/起来都由宿主定状态：渲染端只发意图，三段动画名与闸门都在宿主那一侧
+        console.info('[dsh-pet] 菜单' + (leaf.action === 'sleep' ? '睡觉' : '起来') + ' pet=' + cfg.id);
+        postAction(
+          '/dsh-pet-7340/' + (leaf.action === 'sleep' ? 'sleep' : 'wake') + '?pet=' + encodeURIComponent(cfg.id),
+        )
+          .then((ok: boolean) => {
+            if (!ok) console.warn('[dsh-pet] 菜单' + (leaf.action === 'sleep' ? '睡觉' : '起来') + '失败 pet=' + cfg.id);
+          })
+          .catch((e: unknown) => console.warn('[dsh-pet] 菜单睡觉/起来异常', e));
+        return;
+      }
       if (leaf.action === 'third-party') {
         // 第三方菜单项：只把 (owner, label) 交给宿主，具体做什么由注册方自己去查 /menu/events。
         // 带上当前宠物的 id——同一条菜单项在不同宠物上被点，注册方要能分辨是哪只。
@@ -2205,10 +2309,18 @@ export function makePetUI(rt: {
       // 第三方菜单项（别的插件注册的）统一收在「更多」下：0 项不出现；某个 owner 只有 1 项时
       // 跳过 owner 那层直接平铺（规则见 shared/menu 的 buildMoreBranch）。位置在整棵动作树之后。
       const more = buildMoreBranch(menuItemsRef.current);
+      // 睡觉/起来是同一个入口的两种文案：睡着时点它等于叫醒（与「点击宠物」同义）。
+      // 该条目没配 animations.sleep 就整项不出现——与配置注释「不写 = 没有睡觉功能」一致。
+      const asleep = sleepMachine().sleeping();
+      const canSleep = (petAnims.sleep ?? []).length > 0;
+      const sleepItem: MenuNode = asleep
+        ? { label: '起来', action: 'wake' }
+        : { label: '睡觉', action: 'sleep' };
       const tools: MenuNode[] = [
         { label: '查看余额', action: 'show-balance' },
         { label: '碎碎念', action: 'whisper' },
         { label: '对话', action: 'chat' },
+        ...(canSleep ? [sleepItem] : []),
         { label: '回到初始位置', action: 'home' },
         // Android：悬浮层就是桌面，web/desktop 的区分没有意义 → 只留「暂时隐藏」。
         // 其余平台保持原样：注入与桌面端同一份四选一子菜单。
@@ -2225,6 +2337,7 @@ export function makePetUI(rt: {
       stopThrow(); // 菜单弹出前停住飞行中的宠物
       stopMove(); // 菜单悬停期间宠物不漫游
       if (menuRef.current) menuRef.current.close();
+      (window as unknown as { DshNative?: { setMenuOpen?: (open: boolean) => void } }).DshNative?.setMenuOpen?.(true);
       menuRef.current = mountContextMenu({
         tree,
         x: e.clientX,
@@ -2233,6 +2346,7 @@ export function makePetUI(rt: {
         // 菜单被点外/Esc 关闭（非菜单项路径）：句柄置空，避免残留引用
         onClose: () => {
           if (menuRef.current) menuRef.current = null;
+          (window as unknown as { DshNative?: { setMenuOpen?: (open: boolean) => void } }).DshNative?.setMenuOpen?.(false);
         },
       });
     };
@@ -2562,6 +2676,9 @@ export function makePetUI(rt: {
     // 忽略自动来源），并自己按 expiresAt 定时解除——宿主不会到点推一次"锁没了"。
     const [lockTick, setLockTick] = useState(0);
     const lockRef = useRef<Record<string, LockState>>({});
+    // 睡觉同样是**状态**不是指令：容器统一轮询 pets.<id>.sleep，按宠物分发到对应 PetCard。
+    const [sleepTick, setSleepTick] = useState(0);
+    const sleepRef = useRef<Record<string, SleepState>>({});
     // 第三方菜单项（/state 的 sections.menu）：只在**打开右键菜单那一刻**被读一次，
     // 不参与任何渲染 → 存 ref 就够，不需要 tick（也不需要重渲染整个宠物）。
     const menuItemsRef = useRef<MenuMoreItem[]>([]);
@@ -2581,6 +2698,13 @@ export function makePetUI(rt: {
           // 菜单项是**当前状态**不是"事件"，首拉必须装上：否则刷新页面后第三方菜单会一直是空的，
           // 要等下一次注册（写 sections.menu）才出现。
           menuItemsRef.current = readMenuItems(s.sections.menu?.data, 'web');
+          // 睡觉同样是状态而不是事件：刷新页面时宿主仍记着它在睡，首拉必须补一次；
+          // 否则页面显示醒着，而宿主对「已在睡」不回写叶子，只能等宿主重启才恢复。
+          for (const [petId, entry] of Object.entries(s.pets)) {
+            const hit = entry?.sleep?.data == null ? null : readSleep(entry.sleep);
+            if (hit) sleepRef.current[petId] = hit;
+          }
+          setSleepTick((t) => t + 1);
           return;
         }
         for (const { path, leaf } of takeChanged(s, baseline)) {
@@ -2656,6 +2780,14 @@ export function makePetUI(rt: {
               lockRef.current[petId] = hit;
               setLockTick((t) => t + 1);
             }
+          } else if (path.startsWith('pets.') && path.endsWith('.sleep')) {
+            // 睡觉叶子：路径形如 pets.<id>.sleep（同样按前缀/后缀切片，绝不 split('.')）。
+            const petId = path.slice('pets.'.length, -'.sleep'.length);
+            const hit = readSleep(leaf);
+            if (hit) {
+              sleepRef.current[petId] = hit;
+              setSleepTick((t) => t + 1);
+            }
           }
         }
       };
@@ -2711,6 +2843,8 @@ export function makePetUI(rt: {
             throwCueTick,
             lock: lockRef.current[p.id],
             lockTick,
+            sleep: sleepRef.current[p.id],
+            sleepTick,
             menuItemsRef,
             arena: arenaRef,
           }),

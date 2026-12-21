@@ -58,6 +58,13 @@ export interface Weights {
   move: number;
 }
 
+/** 一套睡觉动作的名字（外层 arrays 是候选，进入该段时随机挑一个） */
+export interface SleepSetSpec {
+  start: string[];
+  loop: string[];
+  end: string[];
+}
+
 /** config.jsonc 的 animations 段 */
 export interface Animations {
   idle: string[];
@@ -67,6 +74,10 @@ export interface Animations {
   moves: MovesConfig;
   categories: Category[];
   events: Events;
+  /** 睡觉动画套（可选）：不写 = 该条目没有睡觉功能 */
+  sleep?: SleepSetSpec[];
+  /** 撞击动画池（可选） */
+  impacts?: string[];
 }
 
 /** 一只宠物（与 jsonc pets[i] 同形，position 嵌套）。
@@ -133,6 +144,11 @@ export interface Pet {
   /** 条目级：工作状态气泡文案（二维数组，外层索引 = workStatus 档位 0..5，内层每档可多句随机抽；
    *  host 合并已填默认，拍平时吹入；整字段缺失 = 不弹工作状态文本，只播动画） */
   workStatusTexts?: string[][];
+  /** 条目级：睡觉拒绝台词（睡着时被叫醒前的拒绝台词池，与 workStatusTexts 同属条目级字段） */
+  sleepRefuseTexts?: string[];
+  /** 条目级：入睡 / 醒来时说的台词 */
+  sleepStartTexts?: string[];
+  sleepEndTexts?: string[];
   /** 全局默认：碎碎念单独指定的服务商 + 模型（host 合并已填默认，拍平时吹入；
    *  provider 与 model 都为空 = 跟随当前对话的模型） */
   whisperModel?: ModelSelection;

@@ -40,6 +40,14 @@ object Store {
     fun readReminders(ctx: Context): String = readText(f(ctx, "reminders.json")).ifEmpty { "" }
     fun writeReminders(ctx: Context, json: String): Boolean = writeAtomic(f(ctx, "reminders.json"), json)
 
+    /** 桌宠气泡笔记（与 WebView /notes 同源）：notes.json */
+    fun readNotes(ctx: Context): String = readText(f(ctx, "notes.json")).ifEmpty { "" }
+    fun writeNotes(ctx: Context, json: String): Boolean = writeAtomic(f(ctx, "notes.json"), json)
+
+    /** 桌宠气泡待办（与 WebView /todos 同源）：todos.json */
+    fun readTodos(ctx: Context): String = readText(f(ctx, "todos.json")).ifEmpty { "" }
+    fun writeTodos(ctx: Context, json: String): Boolean = writeAtomic(f(ctx, "todos.json"), json)
+
     /** 读一个布尔偏好（存 ui-settings.json 里的 flags 对象，不额外建文件）。 */
     fun prefBool(ctx: Context, key: String, def: Boolean): Boolean = try {
         val o = JSONObject(readUiSettings(ctx))
