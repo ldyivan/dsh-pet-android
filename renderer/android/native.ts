@@ -48,6 +48,12 @@ export interface NativeApi {
   startSpeechInput(): string;
   /** 停止语音听写。 */
   stopSpeechInput(): void;
+  /** 气泡笔记（同源存储） */
+  readNotesJson(): string;
+  writeNotesJson(json: string): boolean;
+  /** 气泡待办（同源存储） */
+  readTodosJson(): string;
+  writeTodosJson(json: string): boolean;
 }
 
 declare global {
@@ -78,6 +84,10 @@ const stub: NativeApi = {
   captureScreenshot: () => JSON.stringify({ ok: false, reason: 'unsupported', message: '原生桥不可用' }),
   startSpeechInput: () => JSON.stringify({ ok: false, reason: 'unsupported', message: '原生桥不可用' }),
   stopSpeechInput: () => {},
+  readNotesJson: () => '',
+  writeNotesJson: () => false,
+  readTodosJson: () => '',
+  writeTodosJson: () => false,
 };
 
 export const native: NativeApi = new Proxy({} as NativeApi, {

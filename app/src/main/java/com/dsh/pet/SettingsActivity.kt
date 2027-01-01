@@ -201,6 +201,16 @@ class SettingsActivity : AppCompatActivity() {
     private val REQ_IMPORT_REMINDERS = 1004
     /** 导出文本类文件（Markdown / ics）：内容先存字段，选完文件后写入。 */
     private val REQ_EXPORT_TEXT = 1005
+    private val REQ_EXPORT_ALL = 1006
+    private val REQ_IMPORT_ALL = 1007
+    private var dataBusy = false
+    private lateinit var lastBackupTime: TextView
+    private lateinit var replayCardBtn: Button
+    private val KEY_LAST_BACKUP = "lastFullBackupAt"
+    private lateinit var backupStatus: TextView
+    private lateinit var exportAllBtn: Button
+    private lateinit var importAllBtn: Button
+    private val settingsGroups = ArrayList<Pair<View, TextView>>()
     private var pendingExportText: String = ""
     /** 一次性提示条的偏好键（存 ui-settings.json 的 flags）。 */
     private val KEY_REMINDER_HINT_SHOWN = "reminderHintShown"
@@ -289,6 +299,7 @@ class SettingsActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermState()
+        refreshDataSummary()
         // 无额外无障碍模式
         // 状态可能被通知栏改掉（隐藏/显示、服务被系统回收），本页在前台时就该跟着变：
         // 之前只在 onResume 刷一次，用户从通知栏隐藏再切回来，按钮文案还是旧的。
@@ -312,6 +323,7 @@ class SettingsActivity : AppCompatActivity() {
     private val statePoll = object : Runnable {
         override fun run() {
             refreshPermState()
+            refreshDataSummary()
             main.postDelayed(this, 800L)
         }
     }
@@ -400,8 +412,7 @@ class SettingsActivity : AppCompatActivity() {
         })
 
         // ---------------- 后台保活 ----------------
-        root.addView(card {
-            addView(sectionTitle("后台保活"))
+        root.addView(settingsGroup("后台保活", "电池、自启动与后台显示") {
             addView(desc("保持后台运行，防止被系统清理。"))
 
             batteryBtn = pill("电池优化", false) { KeepAlive.requestIgnoreBattery(this@SettingsActivity) }
@@ -448,8 +459,7 @@ class SettingsActivity : AppCompatActivity() {
         })
 
         // ---------------- 外观 ----------------
-        root.addView(card {
-            addView(sectionTitle("外观"))
+        root.addView(settingsGroup("外观", "大小、透明度与宠物数量") {
             addView(desc("调整即时生效，无需保存。"))
 
             sizeVal = valueLabel()
@@ -482,8 +492,7 @@ class SettingsActivity : AppCompatActivity() {
         })
 
         // ---------------- 互动 ----------------
-        root.addView(card {
-            addView(sectionTitle("互动"))
+        root.addView(settingsGroup("互动", "点击音效与台词库") {
             soundSwitch = Switch(this@SettingsActivity).apply {
                 text = "点击音效"
                 textSize = 14f
@@ -541,8 +550,7 @@ class SettingsActivity : AppCompatActivity() {
         })
 
         // ---------------- AI ----------------
-        root.addView(card {
-            addView(sectionTitle("提醒通知"))
+        root.addView(settingsGroup("提醒通知", "免打扰时段") {
             addView(desc("到点提醒的响铃方式；免打扰时段内改为静默通知（只在通知栏留记录，不响不震）。"))
             val quietSw = Switch(this@SettingsActivity).apply {
                 text = "启用免打扰时段"
@@ -571,8 +579,7 @@ class SettingsActivity : AppCompatActivity() {
                 Store.prefSet(this@SettingsActivity, "quietEnabled", checked)
             }
         })
-        root.addView(card {
-            addView(sectionTitle("天气与环境"))
+        root.addView(settingsGroup("天气与环境", "天气开关与城市") {
             addView(desc("开启后，宠物旁可显示当前城市与天气（数据来自公开免密钥接口，需联网）。"))
             val weatherSw = Switch(this@SettingsActivity).apply {
                 text = "启用天气"
@@ -623,14 +630,20 @@ class SettingsActivity : AppCompatActivity() {
             weatherSw.setOnCheckedChangeListener { _, checked ->
                 Store.prefSet(this@SettingsActivity, "weatherEnabled", checked)
             }
+            cityEdit.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    if (!loading) Store.prefSetStr(this@SettingsActivity, "weatherCity", s.toString().trim())
+                }
+            })
             cityEdit.setOnFocusChangeListener { _, hasFocus ->
                 if (!hasFocus) {
                     Store.prefSetStr(this@SettingsActivity, "weatherCity", cityEdit.text.toString().trim())
                 }
             }
         })
-        root.addView(card {
-            addView(sectionTitle("AI 对话"))
+        root.addView(settingsGroup("AI 对话", "接口、模型与 API Key") {
             aiEnabled = Switch(this@SettingsActivity).apply {
                 text = getString(R.string.settings_ai_enabled)
                 textSize = 14f
@@ -660,9 +673,28 @@ class SettingsActivity : AppCompatActivity() {
             addView(aiHint)
         })
 
+        root.addView(settingsGroup("数据与珍藏", "完整备份、恢复与新年祝福") {
+            addView(desc("备份提醒、待办、笔记、对话记忆和全部应用设置。备份含 API Key 等隐私，请妥善保存。"))
+            val row = LinearLayout(this@SettingsActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(12), 0, 0)
+            }
+            exportAllBtn = pill("导出完整备份", true) { exportAllData() }
+            importAllBtn = pill("导入完整备份", false) { importAllData() }
+            row.addView(exportAllBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(importAllBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(8) })
+            addView(row)
+            backupStatus = desc("导入将替换当前数据；系统权限需在本机重新授权。")
+            addView(backupStatus)
+            lastBackupTime = desc("")
+            addView(lastBackupTime)
+            replayCardBtn = pill("查看新年闪卡", false) { showNewYearOverlay(true) }
+            addView(replayCardBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) })
+            refreshDataSummary()
+        })
+
         // ---------------- 关于与更新 ----------------
-        root.addView(card {
-            addView(sectionTitle("关于与更新"))
+        root.addView(settingsGroup("关于与更新", "版本、更新与开源许可") {
             addView(
                 desc(
                     "${getString(R.string.app_name)} " +
@@ -3212,6 +3244,215 @@ private fun addReminder(r: Reminder) {
     Toast.makeText(this, "已添加「${r.title}」", Toast.LENGTH_SHORT).show()
 }
 
+    /** Compact disclosure groups: whole header is a touch/keyboard target; one open at a time. */
+    private fun settingsGroup(title: String, summary: String, block: LinearLayout.() -> Unit): LinearLayout {
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(12), 0, 0)
+            visibility = View.GONE
+            block()
+        }
+        val arrow = TextView(this).apply {
+            text = "＋"
+            textSize = 22f
+            setTextColor(colorRes(R.color.dsh_section_title))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(52)
+            isFocusable = true
+            isClickable = true
+            contentDescription = "$title，已折叠"
+            val labels = LinearLayout(this@SettingsActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(sectionTitle(title).apply { setPadding(0, 0, 0, 0) })
+                addView(desc(summary).apply { setPadding(0, dp(4), dp(12), 0) })
+            }
+            addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(arrow)
+            val tv = android.util.TypedValue()
+            theme.resolveAttribute(android.R.attr.selectableItemBackground, tv, true)
+            if (tv.resourceId != 0) foreground = ContextCompat.getDrawable(this@SettingsActivity, tv.resourceId)
+            setOnClickListener {
+                currentFocus?.clearFocus()
+                val show = body.visibility != View.VISIBLE
+                settingsGroups.forEach { (other, label) ->
+                    other.visibility = View.GONE; label.text = "＋"
+                    (other.parent as? ViewGroup)?.getChildAt(0)?.let { h ->
+                        h.contentDescription = h.contentDescription.toString().replace("已展开", "已折叠")
+                    }
+                }
+                body.visibility = if (show) View.VISIBLE else View.GONE
+                arrow.text = if (show) "−" else "＋"
+                contentDescription = "$title，" + if (show) "已展开" else "已折叠"
+            }
+        }
+        settingsGroups.add(body to arrow)
+        return card { elevation = 0f; addView(header); addView(body) }
+    }
+
+    private fun flushSettingsForBackup() {
+        currentFocus?.clearFocus()
+        main.removeCallbacks(saveUiRunnable)
+        main.removeCallbacks(saveAiRunnable)
+        persistUi()
+        saveAiSettings(true)
+    }
+
+    private fun refreshDataSummary() {
+        if (!::lastBackupTime.isInitialized) return
+        val timestamp = Store.prefStr(this, KEY_LAST_BACKUP, "").toLongOrNull() ?: 0L
+        lastBackupTime.text = if (timestamp > 0L) {
+            "最近备份时间：" + SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(java.util.Date(timestamp))
+        } else "最近备份时间：尚未备份"
+        replayCardBtn.isVisible = Store.prefBool(this, NewYearPolicy.COLLECTED, false)
+    }
+
+    private fun showNewYearOverlay(replay: Boolean) {
+        if (!hasOverlay()) { openOverlaySettings(); return }
+        try {
+            startForegroundService(Intent(this, NewYearOverlayService::class.java)
+                .putExtra(NewYearOverlayService.REPLAY, replay))
+        } catch (e: Exception) {
+            Toast.makeText(this, "无法显示新年闪卡：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun setDataBusy(busy: Boolean, message: String) {
+        dataBusy = busy
+        exportAllBtn.isEnabled = !busy
+        importAllBtn.isEnabled = !busy
+        backupStatus.text = message
+    }
+
+    private fun exportAllData() {
+        if (dataBusy) return
+        flushSettingsForBackup()
+        try {
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/zip"
+                putExtra(Intent.EXTRA_TITLE, "DshPet-backup-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(java.util.Date()) + ".zip")
+            }, REQ_EXPORT_ALL)
+        } catch (e: Exception) { backupStatus.text = "无法打开文件选择器：${e.message}" }
+    }
+
+    private fun importAllData() {
+        if (dataBusy) return
+        flushSettingsForBackup()
+        try {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }, REQ_IMPORT_ALL)
+        } catch (e: Exception) { backupStatus.text = "无法打开文件选择器：${e.message}" }
+    }
+
+    private fun writeFullBackup(uri: Uri) {
+        setDataBusy(true, "正在导出完整备份…")
+        // File/bridge writes share Store.dataLock; the worker snapshots immutable bytes.
+        Thread {
+            val outcome = runCatching {
+                val records = DataBackup.snapshot(applicationContext)
+                val output = requireNotNull(contentResolver.openOutputStream(uri, "wt")) { "无法写入所选文件" }
+                BackupArchive.write(records, output, UpdateChecker.currentVersion(applicationContext))
+                // Only stamp an archive after its ZIP stream has closed successfully.
+                synchronized(Store.dataLock) {
+                    Store.prefSetStr(applicationContext, KEY_LAST_BACKUP, System.currentTimeMillis().toString())
+                }
+            }
+            main.post {
+                if (!isDestroyed) {
+                    refreshDataSummary()
+                    setDataBusy(false, outcome.fold({ "完整备份已导出。请将文件另存到安全位置。" }, { "导出失败：${it.message}" }))
+                }
+            }
+        }.start()
+    }
+
+    private fun readFullBackup(uri: Uri) {
+        setDataBusy(true, "正在校验备份…")
+        Thread {
+            var temp: File? = null
+            val outcome = runCatching {
+                val archive = File.createTempFile("dsh-backup-", ".zip", cacheDir)
+                temp = archive
+                requireNotNull(contentResolver.openInputStream(uri)) { "无法读取所选文件" }.use { input ->
+                    archive.outputStream().use { out ->
+                        val buffer = ByteArray(8192); var count = 0L
+                        while (true) {
+                            val n = input.read(buffer); if (n < 0) break
+                            count += n; require(count <= BackupArchive.MAX_BYTES) { "备份超过 64 MB" }
+                            out.write(buffer, 0, n)
+                        }
+                    }
+                }
+                BackupArchive.read(archive).also { DataBackup.validate(it) }
+            }
+            temp?.delete()
+            main.post {
+                if (isDestroyed) return@post
+                setDataBusy(false, outcome.exceptionOrNull()?.let { "导入失败，当前数据未改动：${it.message}" } ?: "备份校验通过")
+                outcome.onSuccess { records ->
+                    AppDialogBuilder(this).setTitle("替换全部应用数据？")
+                        .setMessage("当前提醒、待办、笔记、对话记忆和设置将被备份替换，不会合并。建议先导出当前数据。导入完成后桌宠保持停止，重新启用时恢复提醒调度。")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("替换并恢复") { _, _ -> main.post { restoreFullBackup(records) } }
+                        .show()
+                }
+            }
+        }.start()
+    }
+
+    private fun restoreFullBackup(records: Map<String, ByteArray?>) {
+        flushSettingsForBackup()
+        loading = true
+        setDataBusy(true, "正在恢复，请稍候…")
+        // Block edits while restoring, not a second dialog.
+        val blocker = FrameLayout(this).apply {
+            isClickable = true; isFocusable = true
+            setBackgroundColor(colorRes(R.color.dsh_bg_card))
+            addView(ProgressBar(this@SettingsActivity), FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
+            contentDescription = "正在恢复全部数据"
+        }
+        snackOverlay?.addView(blocker, FrameLayout.LayoutParams(-1, -1))
+        val wanted = KeepAlive.isWanted(this)
+        KeepAlive.setWanted(this, false)
+        KeepAlive.cancelAll(this)
+        ReminderScheduler.cancelAll(this)
+        stopService(Intent(this, PetService::class.java))
+        val deadline = android.os.SystemClock.uptimeMillis() + 5000
+        fun resumeAfterFailure(message: String) {
+            loading = false
+            snackOverlay?.removeView(blocker)
+            setDataBusy(false, message)
+            if (wanted) { KeepAlive.setWanted(this, true); KeepAlive.startPet(this, "restore-failed") }
+            else ReminderScheduler.armAll(this)
+        }
+        fun awaitStopped() {
+            if (PetService.running) {
+                if (android.os.SystemClock.uptimeMillis() < deadline) main.postDelayed({ awaitStopped() }, 100)
+                else resumeAfterFailure("未能停止桌宠，数据未替换，请重试。")
+                return
+            }
+            Thread {
+                val outcome = runCatching { DataBackup.restore(applicationContext, records) }
+                main.post {
+                    if (isDestroyed) return@post
+                    outcome.fold({
+                        NoteWidgetProvider.refresh(this)
+                        ReminderWidgetProvider.refresh(this)
+                        Toast.makeText(this, "全部数据已恢复，请重新启用桌宠", Toast.LENGTH_LONG).show()
+                        recreate()
+                    }, { resumeAfterFailure("恢复失败：${it.message}") })
+                }
+            }.start()
+        }
+        main.post { awaitStopped() }
+    }
+
     /** 卡片容器：白底圆角 + 轻阴影，块内直接 addView 即可 */
     private fun card(block: LinearLayout.() -> Unit): LinearLayout {
         val c = LinearLayout(this).apply {
@@ -3658,6 +3899,8 @@ private fun addReminder(r: Reminder) {
         if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         when (requestCode) {
+            REQ_EXPORT_ALL -> writeFullBackup(uri)
+            REQ_IMPORT_ALL -> readFullBackup(uri)
             REQ_EXPORT_REMINDERS -> {
                 try {
                     val json = Store.readReminders(this)
@@ -3718,6 +3961,7 @@ private fun addReminder(r: Reminder) {
 
     /** 启停融合按钮的唯一入口：按当前真实状态决定是启动还是停止 */
     private fun onPowerClick() {
+        if (dataBusy) return
         if (!hasOverlay()) {
             Toast.makeText(this, "请先授予悬浮窗权限", Toast.LENGTH_SHORT).show()
             openOverlaySettings()
@@ -3727,6 +3971,27 @@ private fun addReminder(r: Reminder) {
     }
 
     private fun startPet() {
+        if (dataBusy) return
+        val shown = Store.prefBool(this, NewYearPolicy.SHOWN, false)
+        val showCard = NewYearPolicy.shouldShow(LocalDate.now(), shown)
+        if (!shown) {
+            val ui = try { JSONObject(Store.readUiSettings(this)) } catch (_: Exception) { JSONObject() }
+            val flags = ui.optJSONObject("flags") ?: JSONObject()
+            ui.put("flags", flags.put(NewYearPolicy.SHOWN, true))
+            if (!Store.writeUiSettings(this, ui.toString())) {
+                Toast.makeText(this, "无法保存首次启用状态，请重试", Toast.LENGTH_LONG).show()
+                return
+            }
+        }
+        if (showCard) {
+            flushSettingsForBackup()
+            showNewYearOverlay(false)
+            return
+        }
+        startPetNow()
+    }
+
+    private fun startPetNow() {
         if (!hasOverlay()) {
             Toast.makeText(this, "请先授予悬浮窗权限", Toast.LENGTH_SHORT).show()
             return
@@ -3819,7 +4084,7 @@ private fun addReminder(r: Reminder) {
         opacityHint?.text = if (sysMax >= 0.99) {
             "透明度可调到 100%（已启用不透明模式）。"
         } else {
-            "普通悬浮窗受系统遮挡限制，实际上限约 ${Math.round(sysMax * 100)}%。开启「100% 不透明模式」（无障碍）后可到 100%。"
+            "普通悬浮窗受 Android 12+ 遮挡限制，上限约 ${Math.round(sysMax * 100)}%（无系统权限无法绕过）；开启「100% 不透明模式」（无障碍）后可到 100%。"
         }
         opacityA11yBtn?.text = if (PetA11yService.isEnabled()) "100% 不透明模式 · 已开启" else "开启 100% 不透明模式"
     }
@@ -3832,7 +4097,7 @@ private fun addReminder(r: Reminder) {
             val s = line.trim()
             if (s.isNotEmpty()) sayings.put(s)
         }
-        val obj = JSONObject()
+        val obj = (try { JSONObject(Store.readUiSettings(this)) } catch (_: Exception) { JSONObject() })
             .put("sizeRatio", Math.round(ratio * 1000) / 1000.0)
             .put("opacity", Math.round(op * 100) / 100.0)
             .put("clickSound", soundSwitch.isChecked)
@@ -3866,13 +4131,13 @@ private fun addReminder(r: Reminder) {
      * @param silent true = 输入过程中的自动保存（只更新小字提示，不弹 Toast 打断输入）
      */
     private fun saveAiSettings(silent: Boolean) {
-        val obj = JSONObject()
+        val obj = (try { JSONObject(Store.readAiSettings(this)) } catch (_: Exception) { JSONObject() })
             .put("enabled", aiEnabled.isChecked)
             .put("provider", "openai-compatible")
             .put("baseUrl", baseUrlEdit.text.toString().trim())
             .put("model", modelEdit.text.toString().trim())
             .put("apiKey", apiKeyEdit.text.toString().trim())
-            .put("maxTokens", 1024)
+            .apply { if (!has("maxTokens")) put("maxTokens", 1024) }
         if (!Store.writeAiSettings(this, obj.toString())) {
             aiHint.setTextColor(0xFFC0392B.toInt())
             aiHint.text = "保存失败：无法写入应用私有目录"

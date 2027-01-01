@@ -123,11 +123,6 @@ export function createTransport(ctx: { get: (name: string) => unknown }) {
    * 根本没播完。真正的结束只有渲染端上报的回执知道，所以挂 GET /playback/{id} 等三个终态；
    * 单次 timeout 上限 10 秒，套一层循环把总预算拉长。
    *
-   * **Android 降级**：宿主没实现回执端点（GET /playback/{id} 回 404 / stub，无 status 也无 error）时，
-   * 空转到 30s 预算就是「吃完一顿原地不动几十秒」的元凶。这里探测一次：确认宿主不跟踪本次点播后，
-   * 改为读 DOM 前台 video 的真实进度（currentTime/duration/paused），webm 播完暂停即判 ended，
-   * 预算缩到 playbackFallbackMs，不再卡死。
-   *
    * @param id - 点播编号；null 表示这次点播根本没受理。
    * @returns 终态。
    */
@@ -155,7 +150,7 @@ export function createTransport(ctx: { get: (name: string) => unknown }) {
       if (r.status === 'ended' || r.status === 'failed' || r.status === 'cancelled') {
         return { status: r.status, reason: typeof r.reason === 'string' ? r.reason : undefined };
       }
-      // 宿主不跟踪本次点播（404 / stub：ok=false，或无 status 也无 error）→ 转 DOM 兜底，别空转 30s。
+      // Android：宿主不跟踪本次点播（旧宿主 / stub），改为读前台 video 真实进度，别空转 30s。
       if (!hostUntracked && (r.ok === false || (r.status === undefined && r.error === undefined))) {
         hostUntracked = true;
         const fbDeadline = performance.now() + CFG.playbackFallbackMs;
@@ -166,7 +161,6 @@ export function createTransport(ctx: { get: (name: string) => unknown }) {
           }
           await new Promise((res) => window.setTimeout(res, 90));
         }
-        // 兜底到点仍没读到尾巴：按「已播完」放行，让下一段接力，避免再卡
         return { status: 'ended' };
       }
     }

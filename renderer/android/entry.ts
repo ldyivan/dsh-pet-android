@@ -12,8 +12,13 @@ import { makePetUI } from '../src/client/pet';
 import { startHost } from './host';
 import { native } from './native';
 import { petBridge } from './petbridge';
+/** 点击音效开关：Android 由原生桥 clickSound() 按 ui-settings 判定，这里先关掉上游的 wav 播放避免双响。 */
+import { setClickSoundEnabled } from '../src/client/pet/click-sound.ts';
+
 
 function boot(): void {
+  // 点击音效与台词由原生桥 clickFeedback 统一播，关掉上游 wav 防止一次点击响两遍。
+  setClickSoundEnabled(false);
   // 挂载容器：PetMulti 内部渲染 .dsh-pet-root（position:fixed 铺满视口），
   // 容器本身不参与布局，仅作为 React 根。
   const container = document.createElement('div');

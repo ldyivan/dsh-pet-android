@@ -477,6 +477,8 @@ export function createCardEntry(rt: CardEntryRuntime) {
       handleContextMenu,
       onPointerEnter: (e) => {
         hoverRef.current = true;
+        // Android/触屏没有“悬停”，手指按下后仍可能收到 pointerenter，导致 tooltip 抢占首次拖拽。
+        if ((e as any).pointerType && (e as any).pointerType !== 'mouse') return;
         placeTip(e.clientX, e.clientY); // 先摆位再显示，否则会先在兜底坐标闪一帧。
         card.actions.setTipOn(true);
       },

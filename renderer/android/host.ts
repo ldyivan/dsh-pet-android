@@ -130,8 +130,8 @@ let configLoaded = false;
 
 /** 宠物宽度默认占视口宽度的比例（设置页滑条可改） */
 const PET_RATIO_DEFAULT = 0.42;
-/** 用户可调上限：0.40~0.90（原生设置页滑条同区间，两侧必须同步） */
-const PET_RATIO_MAX = 0.90;
+/** 用户可调上限：0.40~1.60（原生设置页滑条同区间，两侧必须同步） */
+const PET_RATIO_MAX = 1.60;
 const PET_RATIO_MIN = 0.40;
 
 /**
@@ -140,7 +140,7 @@ const PET_RATIO_MIN = 0.40;
  * 而这些是手机专属的显示偏好，不应该能把宠物弄没。
  */
 type UiSettings = {
-  /** 宠物宽度 / 视口宽度（0.40~0.90） */
+  /** 宠物宽度 / 视口宽度（0.40~1.60） */
   sizeRatio: number;
   /** 整体不透明度（0.2~1） */
   opacity: number;
@@ -165,7 +165,7 @@ function uiSettings(): UiSettings {
         .map((x) => x.trim())
     : [];
   return {
-    sizeRatio: Math.min(PET_RATIO_MAX, Math.max(PET_RATIO_MIN, num(raw.sizeRatio, PET_RATIO_DEFAULT))),
+    sizeRatio: Math.min(1.6, Math.max(PET_RATIO_MIN, num(raw.sizeRatio, PET_RATIO_DEFAULT))),
     opacity: Math.min(1, Math.max(0.2, num(raw.opacity, 1))),
     clickSound: raw.clickSound !== false,
     petCount: Math.min(3, Math.max(1, Math.round(num(raw.petCount, 1)))),
@@ -190,12 +190,22 @@ function adaptPetsForScreen(main: Record<string, unknown>): Record<string, unkno
   const ui = uiSettings();
   const list = Array.isArray(main.pets) ? (main.pets as Array<Record<string, unknown>>) : null;
   if (list === null) return main;
-  const size = vw > 0 ? Math.max(96, Math.round(vw * ui.sizeRatio)) : 462;
-  const pets: Array<Record<string, unknown>> = list.map((p) => ({
-    ...p,
-    size,
-    display: normDisplay(p.display),
-  }));
+  const size = vw > 0 ? Math.max(96, Math.min(Math.round(vw * ui.sizeRatio), Math.round(vw * 1.6), Math.round(window.innerHeight * 1.2))) : 462;
+  // 关键：配置里 sizePercent（人物本体占屏宽百分比，默认 20）会在 shared/pet-size 里再夹一次：
+  //   allowed = vw * sizePercent / 100 / 0.375
+  // 默认 20% 时 allowed ≈ vw * 0.533 —— 这就是「大小滑到 50% 以上没变化」的真正原因：
+  // 设置页把 sizeRatio 调大，但渲染层被 sizePercent 卡在 53% 屏宽。
+  // 这里按当前 sizeRatio 反推所需百分比（×37.5），并留 1% 余量，保证 size 是唯一上限。
+  const neededPercent = Math.min(150, Math.ceil(ui.sizeRatio * 37.5) + 1);
+  const pets: Array<Record<string, unknown>> = list.map((p) => {
+    const own = typeof p.sizePercent === 'number' && Number.isFinite(p.sizePercent) ? p.sizePercent : 0;
+    return {
+      ...p,
+      size,
+      sizePercent: Math.max(own, neededPercent),
+      display: normDisplay(p.display),
+    };
+  });
   const corners = ['bottom-right', 'bottom-left', 'top-left', 'top-right'];
   const base = pets[0];
   while (base !== undefined && pets.length < ui.petCount) {
@@ -348,6 +358,31 @@ const NOTE_CATEGORY_MAX = 32;
 
 function lsGet(key: string): unknown {
   try {
+    // Android：笔记/待办与原生主页面同源（Store.notes.json / todos.json）
+    const n = window.DshNative as any;
+    if (key === TODOS_KEY && n && typeof n.readTodosJson === 'function') {
+      const raw = String(n.readTodosJson() || '');
+      if (raw.trim() !== '') return JSON.parse(raw);
+      // 兼容旧版本：从 localStorage 迁移一次
+      const legacy = window.localStorage.getItem(key);
+      if (legacy) {
+        const parsed = JSON.parse(legacy);
+        if (n && typeof n.writeTodosJson === 'function') n.writeTodosJson(JSON.stringify(parsed));
+        return parsed;
+      }
+      return null;
+    }
+    if (key === NOTES_KEY && n && typeof n.readNotesJson === 'function') {
+      const raw = String(n.readNotesJson() || '');
+      if (raw.trim() !== '') return JSON.parse(raw);
+      const legacy = window.localStorage.getItem(key);
+      if (legacy) {
+        const parsed = JSON.parse(legacy);
+        if (n && typeof n.writeNotesJson === 'function') n.writeNotesJson(JSON.stringify(parsed));
+        return parsed;
+      }
+      return null;
+    }
     const raw = window.localStorage.getItem(key);
     return raw === null ? null : (JSON.parse(raw) as unknown);
   } catch {
@@ -357,7 +392,17 @@ function lsGet(key: string): unknown {
 
 function lsSet(key: string, value: unknown): boolean {
   try {
-    window.localStorage.setItem(key, JSON.stringify(value));
+    const n = window.DshNative as any;
+    const json = JSON.stringify(value);
+    if (key === TODOS_KEY && n && typeof n.writeTodosJson === 'function') {
+      const ok = !!n.writeTodosJson(json);
+      if (ok) return true;
+    }
+    if (key === NOTES_KEY && n && typeof n.writeNotesJson === 'function') {
+      const ok = !!n.writeNotesJson(json);
+      if (ok) return true;
+    }
+    window.localStorage.setItem(key, json);
     return true;
   } catch {
     console.warn('[dsh-pet] 本地存储写入失败：' + key);
@@ -837,6 +882,59 @@ function wmoTextOf(code: number): string {
   return '未知';
 }
 
+/** 最近一次原生天气查询的失败原因（供 /environment 回给调用方）。 */
+let nativeEnvironmentReason = '';
+
+/**
+ * 原生天气（唯一数据源）：调 Kotlin WeatherClient 拿同一份 facts。
+ *
+ * 开关 weatherEnabled 与城市 weatherCity 都在 Kotlin 侧读 ui-settings.json 的 flags，
+ * 所以设置页与气泡的开关、城市永远一致；未开启时 Kotlin 返回 ok:false，这里回 null。
+ */
+async function nativeEnvironment(opts: { fresh: boolean; byIp: boolean }): Promise<EnvironmentFacts | null> {
+  nativeEnvironmentReason = '';
+  const api = (window as unknown as { DshNative?: { weatherQueryJson?: (city: string, fresh: boolean) => string } }).DshNative;
+  if (!api || typeof api.weatherQueryJson !== 'function') {
+    // 非 Android（无原生桥）：退回本文件的旧实现，保持 web/desktop 行为。
+    return currentEnvironment({ fresh: opts.fresh, ...(opts.byIp ? { city: '' } : {}) });
+  }
+  let raw = '';
+  try {
+    // 桥参数只能传字符串：'\u0000' = 用设置里的城市（= 不覆盖），空串 = 按出口 IP 定位。
+    raw = String(api.weatherQueryJson(opts.byIp ? '' : '\u0000', opts.fresh) || '');
+  } catch (e) {
+    nativeEnvironmentReason = '天气查询失败：' + String(e);
+    return null;
+  }
+  if (raw.trim() === '') {
+    nativeEnvironmentReason = '天气查询无响应';
+    return null;
+  }
+  try {
+    const o = JSON.parse(raw) as {
+      ok?: unknown;
+      reason?: unknown;
+      region?: unknown;
+      city?: unknown;
+      weather?: unknown;
+    };
+    if (o.ok !== true) {
+      nativeEnvironmentReason = typeof o.reason === 'string' && o.reason !== '' ? o.reason : '天气查询失败';
+      return null;
+    }
+    const facts: EnvironmentFacts = {};
+    if (typeof o.region === 'string' && o.region !== '') facts.region = o.region;
+    if (typeof o.city === 'string' && o.city !== '') facts.city = o.city;
+    if (o.weather !== undefined && o.weather !== null && typeof o.weather === 'object') {
+      facts.weather = o.weather as WeatherSnapshot;
+    }
+    return facts;
+  } catch (e) {
+    nativeEnvironmentReason = '天气数据解析失败：' + String(e);
+    return null;
+  }
+}
+
 /** 查一次此刻的环境；两条链路都失败返回空对象，不抛。 */
 async function computeEnvironment(opts: { fresh?: boolean; city?: string }): Promise<EnvironmentFacts> {
   const city = (opts.city ?? environmentCityOf() ?? '').trim();
@@ -960,7 +1058,7 @@ function createPlayback(petId: string, name: string): PlaybackRecord {
   return record;
 }
 
-/** 落到一个终态：唯一的状态写入点，等待者唤醒也只在这里发生。 */
+/** 写入播放状态：仅终态清除活跃记录，等待者唤醒也只在这里发生。 */
 function finishPlayback(playbackId: string, status: PlaybackStatus, reason?: string): void {
   const record = playbackRecords.get(playbackId);
   if (!record) return;
@@ -968,7 +1066,9 @@ function finishPlayback(playbackId: string, status: PlaybackStatus, reason?: str
   record.updatedAt = Date.now();
   if (status === 'ended') record.endedAt = record.updatedAt;
   if (reason !== undefined) record.reason = reason;
-  if (playbackActiveByPet.get(record.petId) === playbackId) playbackActiveByPet.delete(record.petId);
+  if (isTerminalPlayback(status) && playbackActiveByPet.get(record.petId) === playbackId) {
+    playbackActiveByPet.delete(record.petId);
+  }
   const set = playbackWaiters.get(playbackId);
   if (!set) return;
   for (const waiter of [...set]) {
@@ -1986,7 +2086,13 @@ async function handleApi(url: URL, init?: RequestInit): Promise<Response> {
     const petId = q(url, 'pet').trim();
     const fresh = url.searchParams.get('fresh') === '1';
     const byIp = url.searchParams.get('ip') === '1';
-    const facts = await currentEnvironment({ fresh, ...(byIp ? { city: '' } : {}) });
+    // Android：天气只有一份实现（原生 WeatherClient），开关与城市也都在那一份里。
+    // 不再用本文件里的 currentEnvironment（那是另一套数据源与开关，会与设置页对不上）。
+    const facts = await nativeEnvironment({ fresh, byIp });
+    if (facts === null) {
+      // 未开启 / 查询失败：不写 env 叶子（否则气泡会弹一个空天气）
+      return json({ ok: false, reason: nativeEnvironmentReason }, 200);
+    }
     const body: Record<string, unknown> = { ok: true };
     if (facts.region !== undefined) body.region = facts.region;
     if (facts.city !== undefined) body.city = facts.city;
@@ -2237,8 +2343,10 @@ declare global {
     __dshSaying?: (petId: string) => void;
     /** 通知栏「归位」：遍历调用所有已注册的归位回调（每只 PetCard 一份）。 */
     __dshPetHome?: () => void;
-    /** 通知栏「大小」：按 delta 增减 sizeRatio（0.40~0.90）并落盘 + 触发渲染层重拉。 */
+    /** 通知栏「大小」：按 delta 增减 sizeRatio（0.40~1.60）并落盘 + 触发渲染层重拉。 */
     __dshPetSize?: (delta: number) => void;
+    /** 原生天气结果 → 桌宠 env 气泡（唯一天气气泡；payload 与 EnvState 同形）。 */
+    __dshPetEnv?: (json: string) => void;
   }
 }
 window.__dshReloadConfig = (): void => {
@@ -2258,13 +2366,35 @@ window.__dshPetHome = (): void => {
     }
   }
 };
-/** 大小调节：delta 为归一化比例增量（如 +0.05 / -0.05），结果夹取到 0.40~0.90 后落盘并刷新渲染层。 */
+/**
+ * 原生天气结果 → 桌宠 env 气泡。
+ *
+ * 原生侧（设置页「立即查询」、长按菜单）取完数直接调这里，不再自己画一份原生气泡：
+ * 天气气泡只有这一个（JS 的 env 气泡），数据只有一份（WeatherClient）。
+ */
+window.__dshPetEnv = (json: string): void => {
+  try {
+    const d = JSON.parse(json) as Record<string, unknown>;
+    const petId = typeof d.petId === 'string' && d.petId !== '' ? d.petId : 'main';
+    const data: Record<string, unknown> = { petId, ts: Date.now() };
+    if (typeof d.region === 'string' && d.region !== '') data.region = d.region;
+    if (typeof d.city === 'string' && d.city !== '') data.city = d.city;
+    if (d.weather !== undefined && d.weather !== null && typeof d.weather === 'object') {
+      data.weather = d.weather;
+    }
+    writeSection('env', data);
+  } catch (e) {
+    console.warn('[dsh-pet] __dshPetEnv 解析失败：' + (e instanceof Error ? e.message : String(e)));
+  }
+};
+
+/** 大小调节：delta 为归一化比例增量（如 +0.05 / -0.05），结果夹取到 0.40~1.60 后落盘并刷新渲染层。 */
 window.__dshPetSize = (delta: number): void => {
   const ui = uiSettings();
-  // 参数两种形态（与线上 bundle 同一口径）：落在 [0.35, 0.95] 区间内按「目标比例」解（通知栏进度条
-  // 直接设档位），否则按「增量」解（通知栏 +/- 按钮）。夹取区间同为 0.40~0.90。
+  // 参数两种形态（与线上 bundle 同一口径）：落在 [0.35, 1.65] 区间内按「目标比例」解（通知栏进度条
+  // 直接设档位），否则按「增量」解（通知栏 +/- 按钮）。夹取区间为 0.40~1.60。
   const ev = Number.isFinite(delta) ? delta : 0;
-  const absolute = ev >= 0.35 && ev <= 0.95;
+  const absolute = ev >= 0.35 && ev <= 1.65;
   const next = Math.min(
     PET_RATIO_MAX,
     Math.max(PET_RATIO_MIN, Math.round((absolute ? ev : ui.sizeRatio + ev) * 1000) / 1000),

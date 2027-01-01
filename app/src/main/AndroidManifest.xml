@@ -79,6 +79,15 @@
                 android:resource="@xml/pet_a11y_config" />
         </service>
 
+        <service
+            android:name=".NewYearOverlayService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="首次启用桌宠的新年祝福悬浮卡及珍藏回看" />
+        </service>
+
         <!-- 设置页（唯一可见 Activity） -->
         <!-- taskAffinity=""：独立任务。配合「从最近任务隐藏」开关（window.setExcludeFromRecents），
              让本应用卡片不进最近任务列表——桌宠在桌面常显，唯一可见界面是设置页，藏掉它就不容易被误划掉后台 -->

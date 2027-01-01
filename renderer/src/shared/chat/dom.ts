@@ -390,7 +390,12 @@ export function createChatDom(opts: { capture?: () => Promise<EncodedImage>; hea
     }
   }
 
-  // 按住说话：状态机、录音与结果落点都在 chat/hear-control，这里只把元素与提示行交过去。
+  // 语音输入：桌面/Web 按住说话；Android 用系统语音识别（点击开始/再次点击停止）。
+  const isAndroidApp = typeof location !== 'undefined' && location.hostname === 'appassets.androidplatform.net';
+  if (isAndroidApp) {
+    micBtn.title = '语音识别（点击开始/再次点击停止）';
+    micBtn.setAttribute('aria-label', micBtn.title);
+  }
   const hear = createHearControl({
     micBtn,
     input,

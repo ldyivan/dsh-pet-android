@@ -235,19 +235,14 @@ object ReminderScheduler {
 
     /** 停止桌宠时清空所有提醒闹钟（保留数据，只取消计时）。 */
     fun cancelAll(ctx: Context) {
-        val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val list = Reminder.load(Store.readReminders(ctx))
-        for ((idx, r) in list.withIndex()) {
-            if (r.status == Reminder.STATUS_DONE) continue
-            val i = Intent(ctx, ReminderAlarmReceiver::class.java).apply {
-                action = ReminderAlarmReceiver.ACTION
-                putExtra(ReminderAlarmReceiver.EXTRA_ID, r.id)
-            }
-            val pi = PendingIntent.getBroadcast(
-                ctx, REQ_BASE + (idx % 500), i,
-                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
-            )
-            pi?.cancel()
+        // PendingIntent identity ignores extras; clear every allocated slot, including deleted items.
+        for ((action, base, count) in listOf(
+            Triple(ReminderAlarmReceiver.ACTION, REQ_BASE, 500),
+            Triple(ReminderAlarmReceiver.ACTION_TODO, TODO_REQ_BASE, 400),
+        )) {
+            val intent = Intent(ctx, ReminderAlarmReceiver::class.java).setAction(action)
+            for (idx in 0 until count) PendingIntent.getBroadcast(ctx, base + idx, intent,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)?.cancel()
         }
     }
 

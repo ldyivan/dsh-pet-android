@@ -16,6 +16,7 @@ import java.io.File
  * 原子写：先写 .tmp 再 rename，避免写一半掉电留下半个 JSON。
  */
 object Store {
+    internal val dataLock = Any()
     private fun f(ctx: Context, name: String) = File(ctx.filesDir, name)
 
     fun readUserConfig(ctx: Context): String = readText(f(ctx, "main-config.jsonc"))
@@ -102,11 +103,11 @@ object Store {
     }
 
 
-    private fun readText(f: File): String = try {
+    private fun readText(f: File): String = synchronized(dataLock) { try {
         if (f.exists() && f.isFile) f.readText(Charsets.UTF_8) else ""
     } catch (e: Exception) {
         ""
-    }
+    } }
 
     /**
      * 原子写：先写 .tmp，再改名覆盖。
@@ -116,7 +117,7 @@ object Store {
      * 现在先直接 renameTo（POSIX 下对已存在目标是原子覆盖），失败才退化成删旧+改名，
      * 并且把结果如实返回给调用方。
      */
-    private fun writeAtomic(f: File, content: String): Boolean = try {
+    private fun writeAtomic(f: File, content: String): Boolean = synchronized(dataLock) { try {
         val tmp = File(f.parentFile, f.name + ".tmp")
         tmp.writeText(content, Charsets.UTF_8)
         if (tmp.renameTo(f)) {
@@ -127,7 +128,7 @@ object Store {
         }
     } catch (e: Exception) {
         false
-    }
+    } }
 
     /** 读内置配置（assets/config.jsonc） */
     fun readBuiltinConfig(ctx: Context): String = try {

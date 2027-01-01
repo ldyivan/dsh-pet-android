@@ -103,7 +103,7 @@ let baifanAutoPaused = false;
  * 朝向翻转：loop 模式下视频自行循环、不再触发 dsh-pet.js 的 .play()（它只在换源/重播
  * 时设一次 transform 翻转），于是「左右疾跑不转头、一直朝右」的根因就在这里。
  * 这里按 show.facing() 每 tick 直接驱动前台 video 的水平翻转，约定与 dsh-pet.js 完全一致
- * （素材默认朝左，朝右跑 → scaleX(-1)），离开 chase 时清回（交由 dsh-pet.js 管理非 chase 朝向）。
+ * （素材默认朝左，朝右跑 → scaleX(-1)）。镜像仅在 chase 内接管，其他状态由 dsh-pet.js 管理。
  */
 let chaseLoopTimer = 0;
 function startChaseLoopControl(): void {
@@ -119,7 +119,7 @@ function startChaseLoopControl(): void {
       video.style.transform = s.facing() === 'right' ? 'scaleX(-1)' : '';
     } else {
       video.loop = false;
-      video.style.transform = '';
+      // 主渲染器已按当前朝向设置镜像；这里清空 transform 会让向右移动变成倒着走。
     }
   }, 500);
 }

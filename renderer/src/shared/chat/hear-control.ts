@@ -170,18 +170,26 @@ export function createHearControl(opts: HearControlOptions): HearControl {
       hint.flash(blocked);
       return;
     }
-    if (hearState !== 'idle') return;
-
     // Android：走原生系统语音识别（权限/识别由系统处理）。
+    // 注意：这是系统语音识别（SpeechRecognizer），不是设置里的 AI 对话 API。
     if (isAndroidApp) {
-      const api = (window as unknown as { DshNative?: { startSpeechInput?: () => string } }).DshNative;
+      const api = (window as unknown as { DshNative?: { startSpeechInput?: () => string; stopSpeechInput?: () => void } }).DshNative;
       if (!api || typeof api.startSpeechInput !== 'function') {
         hint.flash('安卓端语音输入暂不可用');
         return;
       }
+      // 已经在识别/准备中：再点一次 = 停止本次识别
+      if (hearState === 'recording' || hearState === 'starting') {
+        try { api.stopSpeechInput?.(); } catch {}
+        hearState = 'idle';
+        paint();
+        hint.hide();
+        return;
+      }
+      if (hearState !== 'idle') return;
       hearState = 'starting';
       paint();
-      hint.show('正在打开语音输入…');
+      hint.show('正在打开语音识别…再次点击麦克风可停止');
       try {
         const raw = api.startSpeechInput();
         let id = raw;
@@ -190,7 +198,7 @@ export function createHearControl(opts: HearControlOptions): HearControl {
           if (parsed && parsed.ok === false) {
             hearState = 'idle';
             paint();
-            hint.flash(parsed.message || '无法打开语音输入');
+            hint.flash(parsed.message || '无法打开语音识别');
             return;
           }
           if (parsed && typeof parsed.id === 'string') id = parsed.id;
@@ -198,7 +206,7 @@ export function createHearControl(opts: HearControlOptions): HearControl {
 
         hearState = 'recording';
         paint();
-        hint.show('正在听…说完后稍等');
+        hint.show('正在听…再次点击麦克风可停止');
 
         await new Promise<void>((resolve) => {
           const w = window as unknown as {
@@ -219,7 +227,7 @@ export function createHearControl(opts: HearControlOptions): HearControl {
               } else if (r.reason === 'cancelled') {
                 hint.hide();
               } else {
-                hint.flash(r.message || '语音识别失败');
+                hint.flash(r.message || '语音识别失败（请确认系统语音识别服务可用）');
               }
             } catch {
               hint.flash('语音识别失败');
@@ -272,19 +280,22 @@ export function createHearControl(opts: HearControlOptions): HearControl {
   micBtn.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
     e.preventDefault(); // 别把焦点从输入框抢走，也别触发选区
-    if (!isAndroidApp) {
-      try {
-        // 捕获指针：松手时鼠标可能已经移出按钮甚至移出窗口，靠它才收得到 pointerup
-        micBtn.setPointerCapture(e.pointerId);
-      } catch {
-        /* 指针已经不在了（窗口失焦/合成事件）：收不到松手就等 24 秒上限兜底 */
-      }
+    if (isAndroidApp) {
+      // Android：点一次开始，再点一次停止（系统识别会话）
+      void start();
+      return;
+    }
+    try {
+      // 捕获指针：松手时鼠标可能已经移出按钮甚至移出窗口，靠它才收得到 pointerup
+      micBtn.setPointerCapture(e.pointerId);
+    } catch {
+      /* 指针已经不在了（窗口失焦/合成事件）：收不到松手就等 24 秒上限兜底 */
     }
     void start();
   });
   /** 松手或指针被系统抢走（切窗口）都算说完；还在等麦克风时先记下，等它回来立刻收尾。 */
   const onRelease = (): void => {
-    if (isAndroidApp) return; // Android 原生语音识别是一次性会话，不按按住/松手录音
+    if (isAndroidApp) return; // Android 原生语音识别走点击开始/停止
     if (hearState === 'starting') {
       wasReleasedEarly = true;
       return;

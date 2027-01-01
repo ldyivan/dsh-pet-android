@@ -13,7 +13,9 @@ import assert from 'node:assert/strict';
 import {
   agentErrorFrame,
   hasBlockingActivity,
+  type HostNotifyFrame,
   isCompletionTurnEnd,
+  lastAssistantText,
   parseToolQuestions,
   reduceNotifyFrame,
   sessionIdOf,
@@ -63,7 +65,7 @@ describe('reduceNotifyFrame —— session/event 子事件 → 帧', () => {
     assert.equal(reduceNotifyFrame({ type: 'turn/end', data: { reason: { kind: 'aborted' } } }), null);
   });
 
-  test('approval/asked → approval/requested 帧（toolName/reason 带上）', () => {
+  test('approval/asked → approval/requested 帧，带工具名与理由', () => {
     const frame = reduceNotifyFrame({
       type: 'approval/asked',
       data: { id: 'a1', toolName: 'pwsh', reason: '需要权限', callId: 'c1' },
@@ -71,11 +73,8 @@ describe('reduceNotifyFrame —— session/event 子事件 → 帧', () => {
     assert.deepEqual(frame, { type: 'approval/requested', toolName: 'pwsh', reason: '需要权限' });
   });
 
-  test('approval/asked 无 reason → 帧不带 reason 字段', () => {
-    assert.deepEqual(reduceNotifyFrame({ type: 'approval/asked', data: { toolName: 'pwsh' } }), {
-      type: 'approval/requested',
-      toolName: 'pwsh',
-    });
+  test('approval/asked 无 toolName → 帧不带 toolName 字段', () => {
+    assert.deepEqual(reduceNotifyFrame({ type: 'approval/asked', data: {} }), { type: 'approval/requested' });
   });
 
   test('tool/call ask_user_question → question/requested 帧（解析 arguments）', () => {
@@ -245,9 +244,9 @@ describe('hasBlockingActivity —— 活动门判据（issue #114）', () => {
     assert.equal(hasBlockingActivity([{ kind: 'turn' }, { kind: 'subagent', items: [{ id: 'm1' }] }]), true);
   });
 
-  test('后台任务（job）/ 活跃定时提醒（schedule）→ 拦', () => {
+  test('后台任务（job）→ 拦；活跃定时任务（schedule）是绑定不是运行 → 放行', () => {
     assert.equal(hasBlockingActivity([{ kind: 'job', items: [{ id: 'j1', label: 'x' }] }]), true);
-    assert.equal(hasBlockingActivity([{ kind: 'schedule' }]), true);
+    assert.equal(hasBlockingActivity([{ kind: 'schedule' }]), false, 'schedule 是长期绑定，不代表此刻在跑');
   });
 
   test('空 / 非数组 / 形状不对 → 放行（判据不可用绝不把通知打哑）', () => {
@@ -261,5 +260,69 @@ describe('hasBlockingActivity —— 活动门判据（issue #114）', () => {
 
   test('未知族 → 放行（宿主新增一族不能让通知整体失效）', () => {
     assert.equal(hasBlockingActivity([{ kind: 'something-new' }]), false);
+  });
+});
+
+describe('lastAssistantText —— 从 assistant/message 里取最后一段正文', () => {
+  test('取最后一个 text 块，保留换行（只去首尾空白）', () => {
+    // 换行必须活到浏览器半侧：shared/notify.ts 按行去代码围栏与表格，这里压平会让那些规则全失效。
+    assert.equal(
+      lastAssistantText({
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: '  改了  三处\n并跑了测试  ' }] } },
+      }),
+      '改了  三处\n并跑了测试',
+    );
+  });
+
+  test('跳过 reasoning 块，只认 text', () => {
+    assert.equal(
+      lastAssistantText({
+        type: 'assistant/message',
+        data: {
+          message: {
+            content: [
+              { type: 'reasoning', text: '这条不该出现' },
+              { type: 'text', text: '真正的回复' },
+            ],
+          },
+        },
+      }),
+      '真正的回复',
+    );
+  });
+
+  test('超长截断到 4000 字，非 assistant/message 一律 null', () => {
+    const long = lastAssistantText({
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: 'x'.repeat(4100) }] } },
+    });
+    assert.equal(long?.length, 4000);
+    assert.equal(lastAssistantText({ type: 'turn/end', data: {} }), null);
+    assert.equal(lastAssistantText({ type: 'assistant/message', data: {} }), null);
+  });
+});
+
+describe('reduceNotifyFrame —— 完成帧带上回复开头', () => {
+  /** 取帧里的 turn/end 数据；帧本身是宽松形状，只有 shared 侧知道 `event`，这里借 unknown 转一次。 */
+  const frameData = (frame: HostNotifyFrame | null): Record<string, unknown> =>
+    (frame as unknown as { event: { data: Record<string, unknown> } }).event.data;
+
+  test('completed + 有正文 → 帧里带 text', () => {
+    const frame = reduceNotifyFrame({ type: 'turn/end', data: { reason: { kind: 'completed' } } }, '改完了');
+    assert.equal(frameData(frame).text, '改完了');
+  });
+
+  test('completed 但没有正文 → 不写 text 字段', () => {
+    const frame = reduceNotifyFrame({ type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    assert.equal('text' in frameData(frame), false);
+  });
+
+  test('error 不挂正文（失败原因走 reason.error）', () => {
+    const frame = reduceNotifyFrame(
+      { type: 'turn/end', data: { reason: { kind: 'error', error: { message: 'boom' } } } },
+      '这段不该出现',
+    );
+    assert.equal('text' in frameData(frame), false);
   });
 });

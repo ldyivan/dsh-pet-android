@@ -34,28 +34,28 @@ export const PIC = {
  */
 export const CFG = {
   groundOffset: 26,
-  prepMs: 1600,
-  travelMs: 2200,
-  runSpeed: 280,
-  patrolSpeedRatio: 1,
-  spawnMs: 2600,
+  prepMs: 2100,
+  travelMs: 5000,
+  runSpeed: 290,
+  patrolSpeedRatio: 0.72,
+  spawnMs: 4200,
   bowlRatio: 0.38,
   maxRice: 2,
   eatPx: 40,
-  arrivePx: 16,
-  tripMaxMs: 2200,
-  sideWatchMs: 1200,
-  idleMs: 120,
-  animLeadMs: 150,
+  arrivePx: 12,
+  tripMaxMs: 4500,
+  sideWatchMs: 400,
+  idleMs: 140,
+  animLeadMs: 300,
   backTurnPenalty: 1.8,
-  pollLatencyMs: 400,
-  preRollSec: 0.2,
+  pollLatencyMs: 1000,
+  preRollSec: 0.35,
   lockTtl: 30000,
   lockWaitMs: 25000,
   renewMs: 6000,
-  flyFallbackMs: 2600,
-  waitBudgetMs: 30000,
+  flyFallbackMs: 5200,
   playbackFallbackMs: 5000,
+  waitBudgetMs: 30000,
   httpTimeoutMs: 20000,
   bubbleMs: 2400,
   footRatio: 0.894,
@@ -81,11 +81,16 @@ export const STYLE_TAG = 'dsh-pet-baifan/baifan.css';
 /** 覆盖层根节点 id，重复挂载时按它摘掉旧的。 */
 export const ROOT_ID = 'dsh-pet-baifan-root';
 
-/** 覆盖层压在宠物之上（渲染端 overlay 是 1000），但压不过 DSH 自己的模态框。 */
-const Z_INDEX = 1500;
+/** 覆盖层压在桌宠之上（桌宠 `.dsh-pet-root` 是 z-index:40）；只保证这一层关系。 */
+// Android：渲染端没有宿主壳的 overlay 槽，覆盖层直接挂 body；须压在桌宠之上、且不遮挡菜单（2147483000）/对话（2147483001）。
+const Z_INDEX = 2000;
 
 /** 覆盖层与米饭、分数的样式。 */
 export const CSS = [
+  // 覆盖层由 shell.overlay 槽承载（AppFrame 的 [data-shell-overlay]，z-index:20），不是 body
+  // 直接子级：宿主给 macOS 写的 body > :not(#root){no-drag} 命中不到它，所以这里不声明
+  // -webkit-app-region——那条声明会在 Windows 上生成一块铺满全窗的 no-drag 排除区，
+  // 把标题栏拖拽带整条挖掉（#323 / #324）。
   '#dsh-pet-baifan-root{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:' + Z_INDEX + '}',
   '.bf-rice{position:absolute;transform-origin:50% 100%;will-change:transform,opacity;',
   'user-select:none;-webkit-user-drag:none;pointer-events:none}',

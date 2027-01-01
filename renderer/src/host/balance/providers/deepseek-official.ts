@@ -1,21 +1,26 @@
 /**
- * DeepSeek 官方 API Key 路由（provider id `deepseek-official`）—— 账户金额。
+ * DeepSeek 官方 API Key 路由（provider id deepseek-official）：账户金额。
  *
- * 接口：`GET https://api.deepseek.com/user/balance`（Bearer）。
- * 三个金额由接口原样透传（不自己按 `granted + topped_up` 重算 `total_balance`）—— 官方路由给的
- * 数字比本插件推算的可信。档位基准与峰谷档位取自 ./deepseek-common.ts（两条 deepseek 路由同一套口径）。
+ * 取 GET https://api.deepseek.com/user/balance 后按币种逐条搬出 balance_infos；
+ * 只取首条会让后面的币种凭空消失。金额原样透传，不按赠送加充值重算。
+ * 档位基准与峰谷取自 ./deepseek-common.ts；重试与校验细节统一走 ./internal.ts。
  *
- * 与账号路由（./deepseek-account.ts）**同 shape、同形**：展示层共用同一套气泡，差异只在取数。
- * `balance_infos` 是**按币种分条的数组**（账户可同时持有 CNY 与 USD），逐条搬出去——
- * 只取 `[0]` 会让排在后面的币种余额凭空消失。
+ * @module dsh-pet/src/host/balance/providers/deepseek-official
  */
-import { deepseekFullBalance, deepseekPricingTier } from '../deepseek-common';
-import { fetchWithRetry, obj, str } from '../internal';
-import type { BalanceProvider } from '../types';
+import { deepseekFullBalance, deepseekPricingTier } from '../deepseek-common.ts';
+import { fetchWithRetry, obj, QUERY_BUDGET_MS, str } from '../internal.ts';
+import { registerBalanceProvider, resolveBalanceProvider } from '../registry.ts';
+import type { BalanceProvider } from '../types.ts';
 
+/** 官方 API Key 路由的 id；独立模式据此判断余额那把 key 是不是 DeepSeek 的。 */
+export const DEEPSEEK_OFFICIAL_PROVIDER_ID = 'deepseek-official';
+
+/** DeepSeek 官方 API Key 路由的内置定义。 */
 export const deepseekOfficial: BalanceProvider = {
-  id: 'deepseek-official',
+  id: DEEPSEEK_OFFICIAL_PROVIDER_ID,
+  name: 'DeepSeek 官方',
   credential: { mode: 'ref', ref: 'DEEPSEEK_API_KEY' },
+  timeoutMs: QUERY_BUDGET_MS,
   async fetch({ key, provider }) {
     const res = await fetchWithRetry('https://api.deepseek.com/user/balance', key);
     if (!res.ok) throw new Error('deepseek balance HTTP ' + res.status);
@@ -43,3 +48,13 @@ export const deepseekOfficial: BalanceProvider = {
     };
   },
 };
+
+/**
+ * 确保内置实现在注册表里；重复调用无副作用（多次装配、热重载都会经过这里）。
+ *
+ * 已经注册过时直接返回，不去覆盖同 id 的另一份——那会让已选的服务商在背后换实现。
+ */
+export function ensureDeepseekOfficialProvider(): void {
+  if (resolveBalanceProvider(DEEPSEEK_OFFICIAL_PROVIDER_ID)) return;
+  registerBalanceProvider(deepseekOfficial);
+}

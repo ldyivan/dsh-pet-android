@@ -3,7 +3,7 @@
 // 依赖 DSH 平台 primitives，不参与 Android 渲染层打包，因此单独提供同形状对象。
 import type { Pet } from '../src/shared/types';
 
-export const petBridge: {
+export interface PetBridge {
   current: Pet[];
   reload: (merged?: Record<string, Record<string, unknown>>) => void;
   template: Pet | undefined;
@@ -12,7 +12,9 @@ export const petBridge: {
   /** 归位回调表：每只 PetCard 挂载时把自己的「回到初始位置」逻辑注册进来，卸载时摘掉。
    *  host.ts 的 window.__dshPetHome 遍历调用（通知栏「归位」按钮经 evaluateJavascript 触发）。 */
   homeCallbacks: Array<() => void>;
-} = {
+}
+
+export const petBridge: PetBridge = {
   current: [],
   reload: () => {},
   template: undefined,

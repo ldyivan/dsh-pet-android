@@ -1003,8 +1003,33 @@ class PetService : Service() {
      * 触摸层窗口本身就等于命中区，所以这里**全部消费**（返回 true）是安全的：
      * 手指落在命中区内本来就该由宠物处理。
      */
+    /** WebView 侧是否有一次按下还没收到对应的 UP/CANCEL（触摸流悬空）。 */
+    @Volatile private var webViewTouchPending = false
+
+    /** 向 WebView 补发一个 CANCEL，把上一次悬空的触摸流收尾。 */
+    private fun cancelPendingWebTouch(wv: WebView) {
+        try {
+            val now = SystemClock.uptimeMillis()
+            val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+            wv.dispatchTouchEvent(cancel)
+            cancel.recycle()
+            Log.i("dsh-pet", "补发 CANCEL 收尾悬空触摸流")
+        } catch (e: Exception) {
+            Log.w("dsh-pet", "补发 CANCEL 失败: ${e.message}")
+        }
+    }
+
     private fun forwardTouch(view: View, ev: MotionEvent) {
         val wv = webView ?: return
+        // 防御：上一次 DOWN 没等到 UP（例如捕获层中途收起、窗口被系统改派）。WebView 里那次
+        // 触摸流就悬着，下一个 DOWN 会被当成同一次手势的后续事件而不生效——表现就是
+        // 「菜单取消后第一次拖动不了桌宠，要拖第二次」。新的 DOWN 之前先补一个 CANCEL 收尾。
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            if (webViewTouchPending) cancelPendingWebTouch(wv)
+            webViewTouchPending = true
+        } else if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+            webViewTouchPending = false
+        }
         // 补偿量必须**实测**，不能按 params.x/y 推算：悬浮窗的最终落点会被状态栏、
         // 导航栏、刘海裁切等系统 insets 二次修正，params 只是「请求值」。读两个 View
         // 的真实屏幕位置求差，系统怎么挪都能对齐。多窗口下每个窗口各自算自己的偏移。
@@ -1137,11 +1162,42 @@ class PetService : Service() {
         }
     }
 
+    /** 捕获层上是否正有一次手势（DOWN 已收到、UP/CANCEL 未到）。 */
+    @Volatile private var captureDownInFlight = false
+    /** 手势中途收到关闭请求：先记下，等 UP/CANCEL 转发完再收回捕获层。 */
+    @Volatile private var captureCollapsePending = false
+    /** 延后收回的兜底重试：手势仍未结束就再等一拍，最多 10 次（约 2 秒）。 */
+    private var captureCollapseTries = 0
+    private val captureCollapseFallback = object : Runnable {
+        override fun run() {
+            if (!captureCollapsePending) return
+            if (captureDownInFlight && captureCollapseTries < 10) {
+                captureCollapseTries++
+                main.postDelayed(this, 200L)
+                return
+            }
+            captureCollapseTries = 0
+            captureCollapsePending = false
+            updateCaptureLayer(false)
+        }
+    }
+
     /** 菜单捕获层：打开铺全屏、关闭收回 1×1（独立窗口，不占触摸窗口池） */
     private fun updateCaptureLayer(open: Boolean) {
         val v = captureView ?: return
         val p = captureParams ?: return
+        if (!open && captureDownInFlight) {
+            // 菜单外点击时 JS 在 DOWN 阶段就同步回调 setMenuOpen(false)。若此刻立刻把捕获层
+            // 收成 1×1，本次手势的 MOVE/UP 会丢失：WebView 里按下态悬空、Chromium 触摸流悬空，
+            // 表现就是「取消菜单后第一次拖动不了桌宠，要拖第二次」。推迟到手势结束再收。
+            captureCollapsePending = true
+            // 兜底：万一本手势的 UP/CANCEL 永远到不了（窗口被系统改派），也要把捕获层收回，
+            // 不能让全屏捕获层一直铺着把桌面锁死。
+            main.postDelayed(captureCollapseFallback, 600L)
+            return
+        }
         if (open) {
+            captureCollapsePending = false
             val (sw, sh) = screenSize()
             p.x = 0
             p.y = 0
@@ -1154,6 +1210,9 @@ class PetService : Service() {
                 Log.w("dsh-pet", "捕获层铺开失败: ${e.message}")
             }
         } else {
+            captureCollapsePending = false
+            captureCollapseTries = 0
+            captureDownInFlight = false
             p.x = 0
             p.y = 0
             p.width = 1
@@ -1185,9 +1244,11 @@ class PetService : Service() {
 
     /** 捕获层触摸分发：菜单外 DOWN → 关闭菜单并把本次手势转发给 WebView（避免二次拖动）；菜单内 → 正常转发 */
     private fun onCaptureTouch(view: View, ev: MotionEvent): Boolean {
-        if (!menuOpen && !captureForwardingAfterMenuClose) return false
+        if (!menuOpen && !captureForwardingAfterMenuClose && !captureCollapsePending) return false
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                captureDownInFlight = true
+                captureCollapsePending = false
                 val sx = ev.rawX
                 val sy = ev.rawY
                 val inside = menuOpen && (!menuRectReady ||
@@ -1205,6 +1266,12 @@ class PetService : Service() {
                 } else {
                     captureConsume = false
                     captureForwardingAfterMenuClose = false
+                    // 菜单已经关了（上一次关闭请求被推迟到这）：本次手势照常转发，抬手时收回，
+                    // 不能让全屏捕获层一直铺着把桌面锁死。
+                    if (!menuOpen) {
+                        captureCollapsePending = true
+                        main.postDelayed(captureCollapseFallback, 600L)
+                    }
                     forwardTouch(view, ev)
                 }
                 return true
@@ -1214,9 +1281,11 @@ class PetService : Service() {
                 val forwarding = captureForwardingAfterMenuClose
                 captureConsume = false
                 captureForwardingAfterMenuClose = false
+                captureDownInFlight = false
                 if (!consume) forwardTouch(view, ev)
-                if (forwarding) {
-                    // 手势结束后再收回捕获层
+                if (forwarding || captureCollapsePending) {
+                    captureCollapsePending = false
+                    // 手势结束后再收回捕获层（保证本次 DOWN/MOVE/UP 完整送达 WebView）
                     main.post { updateCaptureLayer(false) }
                 }
                 return true

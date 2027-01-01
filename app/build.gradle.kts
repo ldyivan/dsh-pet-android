@@ -16,8 +16,8 @@ android {
         applicationId = "com.dsh.pet"
         minSdk = 26
         targetSdk = 35
-        versionCode = 65
-        versionName = "2.0.0-re"
+        versionCode = 68
+        versionName = "2.0.2-re"
     }
 
     // 固定签名：项目内 keystore/dsh-pet.jks（2026-12-20 建，有效期 30 年）。

@@ -42,9 +42,82 @@ export function mountContextMenu(opts: {
   root.addEventListener('contextmenu', (e) => e.preventDefault());
 
   let closed = false;
+  /** 最近一次触屏 pointerup 的时间：紧随其后的合成 click 不再重复展开子菜单。 */
+  let lastTouchUpAt = 0;
+  /** 最近一次拖动滚动菜单列的时间：随后的 pointerup / click 一律不当作点选（防误触）。 */
+  let lastScrollAt = 0;
+  /** 拖动滚动的起判阈值（px）：小于它视为点击抖动，不改 scrollTop。 */
+  const SCROLL_SLOP = 6;
+  /** 当前正在拖动滚动的列（null = 没在滚）。 */
+  let scrollColumn: HTMLElement | null = null;
+  let scrollPointerId = -1;
+  let scrollStartY = 0;
+  let scrollStartTop = 0;
+  let scrollMoved = false;
+
+  /** 拖动滚动中：按指针纵向位移直接改列的 scrollTop。 */
+  const onScrollMove = (e: Event): void => {
+    const pe = e as PointerEvent;
+    const col = scrollColumn;
+    if (!col || pe.pointerId !== scrollPointerId) return;
+    const dy = pe.clientY - scrollStartY;
+    if (!scrollMoved) {
+      if (Math.abs(dy) < SCROLL_SLOP) return;
+      scrollMoved = true;
+    }
+    col.scrollTop = scrollStartTop - dy;
+    if (pe.cancelable) pe.preventDefault();
+  };
+  /** 松手/取消：收监听；刚拖过就在 lastScrollAt 打点，后续 pointerup/click 不再当点选。 */
+  const onScrollEnd = (e: Event): void => {
+    const pe = e as PointerEvent;
+    if (!scrollColumn || pe.pointerId !== scrollPointerId) return;
+    if (scrollMoved) lastScrollAt = Date.now();
+    scrollColumn = null;
+    scrollPointerId = -1;
+    scrollMoved = false;
+    document.removeEventListener('pointermove', onScrollMove, true);
+    document.removeEventListener('pointerup', onScrollEnd, true);
+    document.removeEventListener('pointercancel', onScrollEnd, true);
+  };
+
+  // 菜单里的触摸是原生悬浮窗 dispatchTouchEvent 注入的，Chromium 不把它当滚动手势，
+  // 竖向滑动由这里按指针位移自己改 scrollTop（CSS 已 touch-action:none，不会再有浏览器手势抢走
+  // 或在中途发 pointercancel）。监听挂 document：手指滑出列外也能继续跟手，松手也一定收得到。
+  root.addEventListener(
+    'pointerdown',
+    (e) => {
+      const pe = e as PointerEvent;
+      if (pe.pointerType === 'mouse') return;
+      const target = e.target as Element | null;
+      const col =
+        target && typeof target.closest === 'function'
+          ? (target.closest('.dsh-pet-menu-column') as HTMLElement | null)
+          : null;
+      if (!col || col.scrollHeight <= col.clientHeight + 1) return;
+      scrollColumn = col;
+      scrollPointerId = pe.pointerId;
+      scrollStartY = pe.clientY;
+      scrollStartTop = col.scrollTop;
+      scrollMoved = false;
+      document.addEventListener('pointermove', onScrollMove, true);
+      document.addEventListener('pointerup', onScrollEnd, true);
+      document.addEventListener('pointercancel', onScrollEnd, true);
+    },
+    true,
+  );
+  root.addEventListener(
+    'pointerup',
+    (e) => {
+      if ((e as PointerEvent).pointerType !== 'mouse') lastTouchUpAt = Date.now();
+    },
+    true,
+  );
 
   /** 每个面板当前展开的子面板（无 = 未展开）；hideChain 会沿链清除 */
   const openChild = new Map<HTMLElement, HTMLElement>();
+  // 面板平级挂载到 root，祖先关系必须来自菜单树，而不是 parentElement。
+  const parentPanel = new Map<HTMLElement, HTMLElement>();
   /** 指针整体离开菜单树的兜底关闭定时器（root mouseover 重新进入即取消） */
   let leaveTimer: number | null = null;
 
@@ -86,7 +159,7 @@ export function mountContextMenu(opts: {
     let cur: HTMLElement | null = parentEl;
     while (cur) {
       if (cur.classList.contains('dsh-pet-menu-column')) ancestors.add(cur);
-      cur = cur.parentElement as HTMLElement | null;
+      cur = parentPanel.get(cur) ?? null;
     }
     const pick = pickPanelPosition({
       panel: { w: panel.offsetWidth, h: panel.offsetHeight },
@@ -130,6 +203,7 @@ export function mountContextMenu(opts: {
         item.appendChild(label);
         item.appendChild(arrow);
         const childPanel = buildPanel(node.children); // 递归：子面板已入树（晚于本面板）
+        parentPanel.set(childPanel, panel);
         // 悬停分支：先收掉本面板其它分支已展开的子面板链，再展开当前的。
         // 指针在本菜单树内移动绝不自动收起——跨 4px 缝隙或面板间隙都不会触发关闭。
         const openBranch = (): void => {
@@ -155,17 +229,42 @@ export function mountContextMenu(opts: {
           }, 180);
         });
         item.addEventListener('mouseleave', cancelOpen);
+        // 触屏：按下不能立刻展开子菜单——否则手指一碰到「查询列表」这种分支项，
+        // 子菜单就盖上来，列表根本滑不动（用户反馈的“二级菜单无法滚动”）。
+        // 改为：按下只记起点，抬手时位移小于阈值（= 没在滑动）才展开。
+        let downX = 0;
+        let downY = 0;
+        let downAt = 0;
         item.addEventListener('pointerdown', (e) => {
-          if (e.pointerType !== 'mouse') {
-            cancelOpen();
-            openBranch();
-          }
+          if (e.pointerType === 'mouse') return;
+          downX = e.clientX;
+          downY = e.clientY;
+          downAt = Date.now();
+        });
+        item.addEventListener('pointerup', (e) => {
+          if (e.pointerType === 'mouse') return;
+          if (downAt === 0) return;
+          const moved = Math.abs(e.clientX - downX) + Math.abs(e.clientY - downY);
+          downAt = 0;
+          // 滑动了（或按太久）= 用户在滚列表，不展开子菜单
+          if (moved > 8) return;
+          // 自己驱动的滚动刚结束（位移可能不足 8px）：也不展开
+          if (Date.now() - lastScrollAt < 350) return;
+          cancelOpen();
+          openBranch();
+        });
+        item.addEventListener('pointercancel', () => {
+          downAt = 0;
         });
         item.addEventListener('click', (e) => {
           e.preventDefault();
           e.stopPropagation();
-          cancelOpen();
-          openBranch();
+          // 触摸的 click 紧跟在 pointerup 后：已由 pointerup 展开过了（或刚滑完），
+          // 这里只给鼠标/键盘点击（无 pointerup 路径）补展开，避免滑完列表又弹出子菜单。
+          if (e.detail === 0 || Date.now() - lastTouchUpAt > 600) {
+            cancelOpen();
+            openBranch();
+          }
         });
       } else {
         // 叶子项不展开子菜单；进入时收起同面板已展开的子面板链，否则它会一直挂着
@@ -200,6 +299,12 @@ export function mountContextMenu(opts: {
           item.appendChild(hint);
         }
         item.addEventListener('click', (e) => {
+          // 防误触：刚拖动滚过菜单列，这次的 click 不算点选。
+          if (Date.now() - lastScrollAt < 350) {
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+          }
           // 防误触：子菜单刚在同一位置展开时，合成 click 可能落到新出现的叶子上。
           const panelEl = item.parentElement as HTMLElement | null;
           const openedAt = panelEl ? Number(panelEl.dataset.openAt || '0') : 0;
@@ -267,6 +372,13 @@ export function mountContextMenu(opts: {
     if (closed) return;
     closed = true;
     if (leaveTimer !== null) window.clearTimeout(leaveTimer);
+    // 拖动滚动中菜单被关掉：把挂在 document 上的滚动监听一并摘掉，不留悬挂监听。
+    scrollColumn = null;
+    scrollPointerId = -1;
+    scrollMoved = false;
+    document.removeEventListener('pointermove', onScrollMove, true);
+    document.removeEventListener('pointerup', onScrollEnd, true);
+    document.removeEventListener('pointercancel', onScrollEnd, true);
     leaveTimer = null;
     document.removeEventListener('mousedown', onDocPointerDown, true);
     document.removeEventListener('touchstart', onDocPointerDown as unknown as EventListener, { capture: true } as EventListenerOptions);

@@ -1,0 +1,22 @@
+{
+  "apk": "DshPet_v2.0.2-re_AD_debug.apk",
+  "bytes": 72757740,
+  "sha256": "bf2727dedd5ce9f6071f19917a5a9fcb641164ce0494ee9c114914cf129ac52c",
+  "versionName": "2.0.2-re",
+  "versionCode": 68,
+  "certificateSha256": "dec4025542288ec01a8995deb89b8888616bc2443482c893b58b58e12de93ba5",
+  "assets": {
+    "dsh-pet.js": {
+      "bytes": 400820,
+      "sha256": "e375877b60d11b06a828c009e6cb05b9ce1c22936983c26a6b53ef55c18e1ea5"
+    },
+    "baifan.js": {
+      "bytes": 23753,
+      "sha256": "3b2e9cd4c007b6d641d38dfdb02d28066d32d7d87c9b05b360746c43fc1bdd7c"
+    },
+    "newyear/index.html": {
+      "bytes": 695187,
+      "sha256": "a8a56b91a71c2ef97b9641a573f70cf78a9e1f1ca1303bae78775f6471546ffe"
+    }
+  }
+}

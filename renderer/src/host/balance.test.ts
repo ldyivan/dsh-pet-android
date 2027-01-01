@@ -1,29 +1,43 @@
 /**
  * Command Code 用量的契约测试（provider id `commandcode`，控制面 `/alpha/*`）。
  *
- * 背景：Command Code 的用量在官方 CLI 使用的**未文档化控制面**路由上。插件把它的 5h / 周 / 月
+ * 背景：Command Code 的用量在官方 CLI 使用的未文档化控制面路由上。插件把它的 5h / 周 / 月
  * 三个窗口映射成与 opencode 同构的三窗口用量，展示层因此共用同一套「取最紧迫窗口」逻辑。
  *
  * 本文件把三件事钉住：
  *   ① 真实 GOAT 报文的解析（含 `resetAt: 0` 这类占位值不得被当成 1970 年重置时间）；
  *   ② 失败口径：必填字段缺失/非法一律抛错（→ fetch-error），可选信息一律省略，绝不伪造 0；
- *   ③ 网络链路：四个接口的**顺序与 query**、Bearer 注入、凭证 ref、订阅接口失败不致命。
+ *   ③ 网络链路：四个接口的顺序与 query、Bearer 注入、凭证 ref、订阅接口失败不致命。
  *
  * 用 Node 内置 test runner（node:test），不引入任何 npm 依赖；fetch 用手写 stub 顶替（只跑假数据，不联网）。
  */
-import { test, describe } from 'node:test';
+import { test, describe, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
   listBalanceProviders,
-  matchBalanceProvider,
   parseAccountBalance,
   parseCommandCode,
   queryBalance,
   registerBalanceProvider,
+  resetBalanceProviders,
+  resolveBalanceProvider,
   type BalanceResult,
   type WindowsUsage,
 } from './balance/index.ts';
+import { ensureCommandCodeProvider } from './balance/providers/commandcode.ts';
+import { ensureDeepseekAccountProvider } from './balance/providers/deepseek-account.ts';
+import { ensureDeepseekOfficialProvider } from './balance/providers/deepseek-official.ts';
+import { ensureOpencodeGoProvider } from './balance/providers/opencode-go.ts';
+
+// 内置不再随模块导入自动登记：每个用例先把注册表复位成「只有四个内置」，顺序与装配层一致。
+beforeEach(() => {
+  resetBalanceProviders();
+  ensureOpencodeGoProvider();
+  ensureCommandCodeProvider();
+  ensureDeepseekOfficialProvider();
+  ensureDeepseekAccountProvider();
+});
 
 /** 真实 GOAT 套餐报文（字段名与取值照抄线上响应；`resetAt: 0` 是空闲窗口的占位值） */
 const GOAT_CREDITS = {
@@ -98,18 +112,22 @@ function goatRoute(url: string): Response {
   return res({}, 404);
 }
 
-describe('BALANCE_PROVIDERS —— commandcode 已登记（凭证 COMMANDCODE_API_KEY）', () => {
+describe('注册表 —— commandcode 已登记（凭证 COMMANDCODE_API_KEY）', () => {
   test('provider id 命中 commandcode，凭证 ref 是 COMMANDCODE_API_KEY，且定义自带取数', () => {
-    const def = matchBalanceProvider('commandcode');
-    assert.ok(def && 'credential' in def, '内置服务商必须带凭证声明');
+    const def = resolveBalanceProvider('commandcode');
+    assert.ok(def?.credential, '内置服务商必须带凭证声明');
     assert.equal(def.id, 'commandcode');
     assert.deepEqual(def.credential, { mode: 'ref', ref: 'COMMANDCODE_API_KEY' });
     assert.equal(typeof def.fetch, 'function', '服务商定义必须自带取数（加服务商只写一个文件）');
   });
 
   test('未登记的服务商仍然不命中（→ unsupported，不静默伪造 0）', () => {
-    assert.equal(matchBalanceProvider('unregistered-provider'), undefined);
-    assert.equal(matchBalanceProvider('opencode'), undefined, 'Zen 按量版（opencode）与 Go 是两个 id，前者无用量接口');
+    assert.equal(resolveBalanceProvider('unregistered-provider'), undefined);
+    assert.equal(
+      resolveBalanceProvider('opencode'),
+      undefined,
+      'Zen 按量版（opencode）与 Go 是两个 id，前者无用量接口',
+    );
   });
 });
 
@@ -228,10 +246,45 @@ describe('parseCommandCode —— 必填缺失/非法一律抛错（绝不伪造
       assert.equal(data.monthlyResetsAt, undefined);
     }
   });
+
+  test('区间用量：totalTokens / 输入 / 输出 / 请求数 / 花费 → usage（气泡第三页）', () => {
+    const data = dataOf(
+      parseCommandCode(
+        { credits: { monthlyCredits: 70 } },
+        undefined,
+        {
+          totalCost: 1.5968,
+          totalTokens: 95967948,
+          totalTokensIn: 95489675,
+          totalTokensOut: 478273,
+          totalCount: 745,
+        },
+        'commandcode',
+      ),
+    );
+    assert.deepEqual(data.usage, {
+      totalTokens: 95967948,
+      inputTokens: 95489675,
+      outputTokens: 478273,
+      requests: 745,
+      spentUsd: 1.5968,
+    });
+  });
+
+  test('区间用量字段不全 → 不出这一页（不拿 0 顶替）', () => {
+    for (const summary of [
+      { totalCost: 1 },
+      { totalCost: 1, totalTokens: 10, totalTokensIn: 8, totalTokensOut: 2 },
+      { totalCost: 1, totalTokens: 10, totalTokensIn: 8, totalTokensOut: 2, totalCount: 'x' },
+    ]) {
+      const data = dataOf(parseCommandCode({ credits: { monthlyCredits: 70 } }, undefined, summary, 'commandcode'));
+      assert.equal(data.usage, undefined, '缺字段时必须整页缺省：' + JSON.stringify(summary));
+    }
+  });
 });
 
 describe('queryBalance —— 网络链路（fetch stub）', () => {
-  test('四个接口按序请求，Bearer 注入，orgId / since 正确回填', async () => {
+  test('四个接口按序请求，Bearer 注入，orgId 回填（summary 不带 since）', async () => {
     const stub = stubFetch(goatRoute);
     const refs: string[] = [];
     try {
@@ -244,7 +297,7 @@ describe('queryBalance —— 网络链路（fetch stub）', () => {
         'https://api.commandcode.ai/alpha/whoami?limits=1',
         'https://api.commandcode.ai/alpha/billing/credits?orgId=org-1',
         'https://api.commandcode.ai/alpha/billing/subscriptions?orgId=org-1',
-        'https://api.commandcode.ai/alpha/usage/summary?since=2026-09-13T01%3A01%3A27.000Z&orgId=org-1',
+        'https://api.commandcode.ai/alpha/usage/summary?orgId=org-1',
       ]);
       assert.deepEqual([...new Set(stub.auths)], ['Bearer k-123']);
       assert.deepEqual(refs, ['COMMANDCODE_API_KEY']);
@@ -265,8 +318,8 @@ describe('queryBalance —— 网络链路（fetch stub）', () => {
       assert.equal(stub.calls[2], 'https://api.commandcode.ai/alpha/billing/subscriptions');
       assert.equal(
         stub.calls[3],
-        'https://api.commandcode.ai/alpha/usage/summary?since=2026-09-13T01%3A01%3A27.000Z',
-        'orgId 没有就不带，但订阅拿到的当期起始时间照常带（since）',
+        'https://api.commandcode.ai/alpha/usage/summary',
+        'orgId 没有就不带；summary 也不带 since——服务端默认区间就是计费周期',
       );
     } finally {
       stub.restore();
@@ -283,7 +336,7 @@ describe('queryBalance —— 网络链路（fetch stub）', () => {
       assert.equal(
         stub.calls[3],
         'https://api.commandcode.ai/alpha/usage/summary?orgId=org-1',
-        '没拿到当期起始时间就不带 since（默认区间由服务端决定，插件不猜）',
+        '订阅失败只缺重置时间；summary 一律不带 since（区间由服务端按计费周期决定）',
       );
     } finally {
       stub.restore();
@@ -347,8 +400,8 @@ describe('deepseek-account —— DSH 账号路由（走账号服务，不是 HT
   };
 
   test('provider id 命中 deepseek-account，shape 与 deepseek-official 相同，凭证模式为 none（无 API Key）', () => {
-    const def = matchBalanceProvider('deepseek-account');
-    assert.ok(def && 'credential' in def, '内置服务商必须带凭证声明');
+    const def = resolveBalanceProvider('deepseek-account');
+    assert.ok(def?.credential, '内置服务商必须带凭证声明');
     assert.equal(def.id, 'deepseek-account');
     assert.deepEqual(def.credential, { mode: 'none' }, '账号路由没有 API Key，凭证由账号服务持有');
     assert.equal(typeof def.fetch, 'function');
@@ -522,10 +575,11 @@ describe('deepseek-account —— DSH 账号路由（走账号服务，不是 HT
   });
 });
 
-describe('注册表 —— 第三方 provider（register / list / match）', () => {
-  /** 一个最小可用的第三方 provider（points 形态） */
+describe('注册表 —— 第三方 provider（register / list / resolve）', () => {
+  /** 一个最小可用的第三方 provider（points 形态）；不声明 credential = 自己取数。 */
   const plugin = (id: string) => ({
     id,
+    name: id + ' 服务商',
     async fetch({ provider }: { provider: string }) {
       return {
         ok: true as const,
@@ -536,20 +590,52 @@ describe('注册表 —— 第三方 provider（register / list / match）', () 
     },
   });
 
-  test('注册后命中，list 里可见；注销后回落 unsupported', () => {
+  test('注册后命中，目录里可见；注销后回落 unsupported', () => {
     const dispose = registerBalanceProvider(plugin('plugin-a'));
     try {
-      assert.equal(matchBalanceProvider('plugin-a')?.id, 'plugin-a');
-      assert.ok(listBalanceProviders().external.includes('plugin-a'));
-      assert.ok(listBalanceProviders().builtin.includes('commandcode'), '内置仍在列表里');
+      assert.equal(resolveBalanceProvider('plugin-a')?.id, 'plugin-a');
+      const ids = listBalanceProviders().providers.map((entry) => entry.id);
+      assert.ok(ids.includes('plugin-a'), '第三方与内置在同一份目录里');
+      assert.ok(ids.includes('commandcode'), '内置仍在列表里');
     } finally {
       dispose();
     }
-    assert.equal(matchBalanceProvider('plugin-a'), undefined, '注销后不再命中');
+    assert.equal(resolveBalanceProvider('plugin-a'), undefined, '注销后不再命中');
   });
 
-  test('不能覆盖内置 id', () => {
-    assert.throws(() => registerBalanceProvider(plugin('deepseek-official')), /不能覆盖内置服务商/);
+  test('目录项只带 id 与 name，顺序即注册顺序', () => {
+    assert.deepEqual(listBalanceProviders().providers[0], { id: 'opencode-go', name: 'opencode Go' });
+    for (const entry of listBalanceProviders().providers) {
+      assert.deepEqual(Object.keys(entry).sort(), ['id', 'name'], '目录项不得带取数或凭证字段');
+    }
+  });
+
+  test('内置 id 已被占用 → 第三方注册同一个 id 被拒（内置先登记，没有特权分支）', () => {
+    assert.throws(() => registerBalanceProvider(plugin('deepseek-official')), /已被注册/);
+  });
+
+  test('定义不合法 → TypeError：缺 name、id 非 kebab-case、缺 fetch', () => {
+    assert.throws(
+      () =>
+        registerBalanceProvider({
+          id: 'plugin-x',
+          fetch: async () => plugin('plugin-x').fetch({ provider: 'x' }),
+        } as never),
+      /name/,
+    );
+    assert.throws(() => registerBalanceProvider({ ...plugin('Plugin-X') }), /kebab-case/);
+    assert.throws(() => registerBalanceProvider({ id: 'plugin-y', name: '有名字' } as never), /fetch/);
+  });
+
+  test('credential 形态不合法 → TypeError', () => {
+    assert.throws(
+      () => registerBalanceProvider({ ...plugin('plugin-z'), credential: { mode: 'ref', ref: '' } } as never),
+      /credential\.ref/,
+    );
+    assert.throws(
+      () => registerBalanceProvider({ ...plugin('plugin-z'), credential: { mode: 'cookie' } } as never),
+      /credential\.mode/,
+    );
   });
 
   test('重复注册同一个 id → 抛错（不静默覆盖）', () => {
@@ -567,17 +653,18 @@ describe('注册表 —— 第三方 provider（register / list / match）', () 
     const second = registerBalanceProvider(plugin('plugin-c'));
     first(); // 迟到的注销（旧插件实例的 cleanup）
     try {
-      assert.equal(matchBalanceProvider('plugin-c')?.id, 'plugin-c');
+      assert.equal(resolveBalanceProvider('plugin-c')?.id, 'plugin-c');
     } finally {
       second();
     }
   });
 
-  test('queryBalance：第三方分支不解析 key、不传 resolveAccount', async () => {
+  test('queryBalance：没声明 credential 的服务商拿不到 key，也拿不到 resolveAccount', async () => {
     let keyAsked = 0;
-    let seen: unknown;
+    let seen: { provider: string; key: string; resolveAccount?: unknown } | undefined;
     const dispose = registerBalanceProvider({
       id: 'plugin-d',
+      name: 'plugin-d 服务商',
       async fetch(ctx) {
         seen = ctx;
         return { ok: true, provider: ctx.provider, shape: 'points', data: { unit: '积分', total: '1' } };
@@ -593,8 +680,70 @@ describe('注册表 —— 第三方 provider（register / list / match）', () 
         async () => ({ status: 'ready' }),
       );
       assert.ok(r.ok && r.shape === 'points');
-      assert.equal(keyAsked, 0, '第三方分支不得去解析凭证');
-      assert.deepEqual(seen, { provider: 'plugin-d' }, 'fetch 只能拿到 provider（没有 key / resolveAccount）');
+      assert.equal(keyAsked, 0, '没声明凭证就不得去解析凭证');
+      assert.equal(seen?.provider, 'plugin-d');
+      assert.equal(seen?.key, '', '没有凭证时 key 是空串');
+      assert.equal(seen?.resolveAccount, undefined, '账号查询只给声明了 none 的服务商');
+    } finally {
+      dispose();
+    }
+  });
+
+  test('queryBalance：声明 mode:ref 才解析 key，且不转发账号查询', async () => {
+    let askedRef = '';
+    let seen: { key: string; resolveAccount?: unknown } | undefined;
+    const dispose = registerBalanceProvider({
+      id: 'plugin-ref',
+      name: 'plugin-ref 服务商',
+      credential: { mode: 'ref', ref: 'PLUGIN_KEY' },
+      async fetch(ctx) {
+        seen = ctx;
+        return { ok: true, provider: ctx.provider, shape: 'points', data: { unit: '积分', total: '2' } };
+      },
+    });
+    try {
+      const r = await queryBalance(
+        'plugin-ref',
+        async (ref) => {
+          askedRef = ref;
+          return 'secret';
+        },
+        async () => ({ status: 'ready' }),
+      );
+      assert.ok(r.ok);
+      assert.equal(askedRef, 'PLUGIN_KEY', '按声明的 ref 解析');
+      assert.equal(seen?.key, 'secret');
+      assert.equal(seen?.resolveAccount, undefined, 'ref 路由不该顺带读账号余额');
+    } finally {
+      dispose();
+    }
+  });
+
+  test('queryBalance：声明 mode:none 才拿到账号查询；缺账号服务时 credential-missing', async () => {
+    let seen: { key: string; resolveAccount?: unknown } | undefined;
+    const dispose = registerBalanceProvider({
+      id: 'plugin-account',
+      name: 'plugin-account 服务商',
+      credential: { mode: 'none' },
+      async fetch(ctx) {
+        seen = ctx;
+        return { ok: true, provider: ctx.provider, shape: 'points', data: { unit: '积分', total: '3' } };
+      },
+    });
+    try {
+      await queryBalance(
+        'plugin-account',
+        async () => 'k',
+        async () => ({ status: 'ready' }),
+      );
+      assert.equal(typeof seen?.resolveAccount, 'function', 'none 路由拿到账号查询');
+      assert.equal(seen?.key, '', 'none 路由不解析 key');
+      assert.deepEqual(await queryBalance('plugin-account', async () => 'k'), {
+        ok: false,
+        provider: 'plugin-account',
+        reason: 'credential-missing',
+        message: '缺少账号服务（plugin-account）',
+      });
     } finally {
       dispose();
     }
@@ -603,6 +752,7 @@ describe('注册表 —— 第三方 provider（register / list / match）', () 
   test('queryBalance：第三方 fetch 抛错 → fetch-error（与内置同一口径）', async () => {
     const dispose = registerBalanceProvider({
       id: 'plugin-e',
+      name: 'plugin-e 服务商',
       async fetch() {
         throw new Error('boom');
       },
@@ -614,6 +764,36 @@ describe('注册表 —— 第三方 provider（register / list / match）', () 
         reason: 'fetch-error',
         message: 'boom',
       });
+    } finally {
+      dispose();
+    }
+  });
+
+  test('queryBalance：第三方返回 custom 形态原样透传（host 不校验也不改形状）', async () => {
+    // host 侧的职责只是"把第三方交来的结果写进叶子"：tree 的白名单裁剪在客户端解析层
+    // （src/shared/balance/parse.ts）。这里钉住"不篡改"——否则第三方设计好的布局会在中途变形。
+    const custom = {
+      ok: true as const,
+      provider: 'plugin-f',
+      shape: 'custom' as const,
+      data: {
+        views: [
+          { tag: 'div' as const, children: [{ tag: 'span' as const, text: '剩余 12 次' }] },
+          { tag: 'div' as const, text: '本月已用 8 次' },
+          { tag: 'div' as const, text: '下月 1 日重置' },
+        ],
+        percent: 40,
+      },
+    };
+    const dispose = registerBalanceProvider({
+      id: 'plugin-f',
+      name: 'plugin-f 服务商',
+      async fetch() {
+        return custom;
+      },
+    });
+    try {
+      assert.deepEqual(await queryBalance('plugin-f', async () => 'k'), custom);
     } finally {
       dispose();
     }

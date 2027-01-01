@@ -168,10 +168,22 @@ async function readFileBytes(file: File): Promise<Uint8Array> {
   }
 }
 
+function sniffImageType(bytes: Uint8Array): PetImageMediaType | undefined {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return 'image/gif';
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp';
+  return undefined;
+}
+
 export async function encodeImageFile(file: File): Promise<EncodedImage> {
-  const mediaType = imageMediaTypeOf(file);
-  if (!mediaType) throw new Error('不是可发送的图片');
+  let mediaType = imageMediaTypeOf(file);
   const raw = await readFileBytes(file);
+  if (!mediaType) mediaType = sniffImageType(raw);
+  if (!mediaType) {
+    // Android 选图有时拿不到 MIME/扩展名；若能被浏览器解码，统一按 jpeg 发送。
+    mediaType = 'image/jpeg';
+  }
   // Android WebView 对 content:// 选图的 File/Blob 有时可读但 image 解码异常；
   // 用 data URL + Image 解码拿尺寸/预览，必要时走 canvas 重编码。
   const dataUrl = 'data:' + mediaType + ';base64,' + bytesToBase64(raw);

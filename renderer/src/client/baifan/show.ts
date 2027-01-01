@@ -22,9 +22,9 @@ export interface Show {
   halt: (reason?: string) => Promise<void>;
   /** 这一场是否在跑；菜单用它避免重复开演。 */
   isRunning: () => boolean;
-  /** 是否处于「追饭」相位（baifan.js 据此让前台 video 循环播 chase 动画，消除顿挫）。 */
+  /** Android：追饭相位（baifan.js 据此让前台 video 循环播 chase 动画）。 */
   isChasing: () => boolean;
-  /** 当前朝向（chase 阶段左右疾跑据此驱动前台 video 水平翻转；不依赖 dsh-pet.js 重播）。 */
+  /** Android：当前朝向（追饭左右疾跑据此驱动前台 video 水平翻转）。 */
   facing: () => 'left' | 'right';
 }
 
@@ -291,8 +291,8 @@ export function createShow(deps: ShowDeps): Show {
 
   /** 前台现在播的是不是这一段侧身跑（兜底判据：位置写入会不会顶掉点播，文档没有保证）。 */
   function sidePlaying(): boolean {
-    // 假 ctx（Android DOM 自读）读不到 progress.anim，此时用内部接力态 side.active 判断：
-    // 接力链还活着（active=true）就不该让看门狗再补，否则两套 runSide 互相作废 = 抽搐。
+    // Android：假 ctx 读不到 progress.anim，此时用内部接力态 side.active 判断：
+    // 接力链还活着就不该让看门狗再补，否则两套 runSide 互相作废 = 抽搐。
     if (side.active) return true;
     const p = transport.progress(petId);
     return p !== null && typeof p.anim === 'string' && p.anim === current.chase;
